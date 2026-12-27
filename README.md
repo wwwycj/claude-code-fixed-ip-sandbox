@@ -64,7 +64,7 @@ The tunnel is just a private transport pipe. Anthropic never sees the tunnel exi
 
 ---
 
-## 3. Quick start for beginners: three double-click scripts
+## 3. Lazy-mode quick start: three double-click scripts
 
 In the repository root you'll find three plain Windows batch files. You never have to touch a command line if you don't want to:
 
@@ -196,13 +196,25 @@ That contradicts the US fixed-IP story inside the container. Use a **dedicated, 
 1. **Language**: `en-US` for UI and `Accept-Language`.
 2. **Timezone**: matching your upstream IP's location (default container timezone is `America/Chicago`, US Central).
 3. **WebRTC**: disabled or restricted so it can't leak your host/public IP outside the proxy.
-4. **Proxy**: forced through **the same upstream fixed IP** (e.g., a proxy extension pointing to `http://<UPSTREAM_PROXY_IP>:<UPSTREAM_PROXY_PORT>` and entering credentials in the prompt — avoid putting passwords on browser command-line arguments where local process listings can read them).
+4. **Proxy**: forced through **the same upstream fixed IP**. Recommended: the extension-free local auth relay via `-UseLocalRelay` (see below and Section 12.2 — no password prompt, no proxy extension, password never on the command line). Without it, Chrome connects directly to `http://<UPSTREAM_PROXY_IP>:<UPSTREAM_PROXY_PORT>` and prompts for proxy credentials (avoid putting passwords on command-line arguments where local process listings can read them).
 
 > **Shortcut:** instead of setting all this up by hand, double-click `Open-Login-Browser.cmd` in the repo root. It opens Chrome with a separate clean profile folder (outside the repo), forces your upstream fixed proxy IP (no password on the command line — Chrome asks for it in a prompt), passes `--lang=en-US`, and blocks non-proxied WebRTC UDP. See **Section 12.2** for details and how to handle the browser timezone.
 
 Before opening the OAuth URL in that profile, visit `https://api.ipify.org` in it and confirm it shows **exactly** `EXPECTED_EXIT_IP`. Complete the OAuth approval there, paste the code back into `claude`, and check `claude auth status` inside the container.
 
 Compliance note: per Anthropic's official terms, subscription OAuth tokens are meant for official Claude Code / Claude.ai usage. Verify current plan details and pricing on Anthropic's official pages.
+
+### Full walkthrough: clean sign-up → iOS Pro IAP → sandbox OAuth → phone Remote Control
+
+If you are starting from zero (no Claude account yet) or need the exact tested sequence for iOS in-app purchase and mobile control:
+
+- **Walkthrough guide**: [docs/Registration-Pro-Remote.md](docs/Registration-Pro-Remote.md) · [简体中文](docs/Registration-Pro-Remote.zh-CN.md)
+- Covers 5 stages:
+  1. Clean Chrome via `-UseLocalRelay` loopback auth relay (zero extensions, no password popup), verified on Claude's official `https://claude.ai/cdn-cgi/trace` (`ip` and `loc=US`);
+  2. Registering a new Claude account from scratch inside that clean Chrome (magic link ~10-min expiry, `g.co/sc` security code, Free plan, turning off `Help improve our AI models`, disabling Chrome sync to block extension pollution);
+  3. Buying **Pro Monthly** via US Apple ID in-app purchase in the official iPhone Claude App (bypasses web Stripe card declines; includes phone `loc=US` check and Annual-billing warning);
+  4. Sandbox subscription OAuth via `claude auth login --claudeai` and verifying `auth status` (`subscriptionType: "pro"`);
+  5. Running `claude remote-control` in the container and controlling it from the iPhone Claude App's `Code` tab (including boundaries, Chinese prompts, and a do/don't cheat sheet).
 
 ---
 
@@ -493,6 +505,9 @@ We reviewed three mainstream options before building this, and none met all thre
 ├── .gitignore                   # Ignores .env, .env.bak*, credentials, backups/, private-backup*, locks, logs, workspace
 ├── compose.yaml                 # Two-container topology, internal network, cap drops, US locale/TZ env
 ├── backups/                     # Created at runtime for encrypted backups (git-ignored, not in repo)
+├── docs/
+│   ├── Registration-Pro-Remote.md       # End-to-end guide: clean sign-up → iOS Pro IAP → OAuth → Remote Control
+│   └── Registration-Pro-Remote.zh-CN.md # 全流程中文手册
 ├── build/
 │   ├── Dockerfile.claude        # Business image: Debian slim + en_US.UTF-8 + America/Chicago + binary
 │   ├── Dockerfile.gateway       # Gateway image: Python 3 + iptables + curl + CA certs
@@ -513,7 +528,8 @@ We reviewed three mainstream options before building this, and none met all thre
 │   ├── Recover-Sandbox.ps1      # Verifies link + gateway exit IP before clearing lock and re-accepting
 │   ├── Backup-Sandbox.ps1       # Exports config volume + 7-Zip AES-256 archive with encrypted file names
 │   ├── Restore-Sandbox.ps1      # Decrypts + saves pre-restore copies + restores volume + runs acceptance
-│   ├── Start-CleanLoginBrowser.ps1 # Isolated profile + forced proxy + WebRTC limits login browser
+│   ├── Start-CleanLoginBrowser.ps1 # Isolated profile + forced proxy + WebRTC limits login browser (-UseLocalRelay supported)
+│   ├── Start-LocalProxyRelay.ps1  # Loopback auth relay: injects upstream auth, no 407 popup, no proxy extension
 │   └── Doctor.ps1               # Read-only status collector with multi-layer redaction
 └── secrets/
     └── nm_auth.example.txt      # Single-line username:password format example
@@ -620,7 +636,7 @@ Section 4 explained why you shouldn't open Claude's OAuth link in your everyday 
    - Launches Chrome with a separate, clean profile folder **outside the repository**: `C:\Users\<you>\AppData\Local\ClaudeSandboxLoginProfile`. No personal history or cookies mixed in, and nothing inside the repo to accidentally commit to git.
    - Forces Chrome's traffic through the upstream fixed proxy `IP:port` from `.env`. **Your proxy password is NOT placed on the command line** (so other programs on your PC inspecting process arguments can't read it).
    - Passes `--lang=en-US` and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` to reduce WebRTC IP leaks.
-   - Opens `https://api.ipify.org` first so you can check the exit IP right away.
+   - Passes `--accept-lang="en-US,en;q=0.9"` and opens `https://api.ipify.org` first so you can check the exit IP right away (override with `-Url`, e.g. `-Url "https://claude.ai/cdn-cgi/trace"`).
 2. **What you still need to do by hand:**
    - **Proxy login popup:** if Chrome shows a proxy sign-in box, enter your **proxy provider's username and password** (NOT your Claude password).
    - **Verify the IP on screen:** confirm the IP shown on `api.ipify.org` is **character-for-character identical** to your fixed IP (`EXPECTED_EXIT_IP`). Do not continue logging in if it differs.
@@ -629,6 +645,17 @@ Section 4 explained why you shouldn't open Claude's OAuth link in your everyday 
      - Open the OAuth URL in this clean browser, authorize, and paste the code back into your sandbox terminal;
      - Close this clean browser window and switch Windows timezone back to **`(UTC+08:00) Beijing`** (you can turn automatic timezone back on afterward).
    - **Use this window for one thing only:** opening your Claude OAuth link. Don't browse personal sites, YouTube, shopping, or personal email in it. Once `claude auth status` inside the sandbox confirms you're logged in, close the browser window — Claude runs inside the container and does not need this browser window left open.
+
+**Recommended option: add `-UseLocalRelay` (no password popup, zero proxy extensions)**
+
+Some upstream HTTP proxies drop unauthenticated `CONNECT` requests instead of replying with a standard `407` challenge, making Chrome show `Network error` without prompting. With `-UseLocalRelay`, the launcher auto-starts `scripts/Start-LocalProxyRelay.ps1` on loopback `127.0.0.1:18081`: it reads upstream host/port from `.env` and `username:password` from `secrets/nm_auth.txt` and injects the `Proxy-Authorization` header for Chrome — **no password on Chrome's command line, no 407 popup, and no SwitchyOmega extension needed**. By default it listens on `127.0.0.1` only (unreachable from other LAN devices). Run from PowerShell at the repo root:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Start-CleanLoginBrowser.ps1" -UseLocalRelay -Url "https://claude.ai/cdn-cgi/trace"
+# Or: .\Open-Login-Browser.cmd -UseLocalRelay
+```
+
+---
 
 ### 12.3 One-click anonymized diagnostic report (`Doctor.cmd`)
 
