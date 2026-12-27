@@ -17,6 +17,7 @@ workspace/
 baseline/
 downloads/
 private-backup*/
+backups/
 
 # OS / editor noise
 __pycache__/

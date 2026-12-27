@@ -104,3 +104,47 @@ function Ensure-DockerRunning {
     }
     throw "Docker daemon did not become ready within $TimeoutSeconds seconds. Open Docker Desktop and check WSL status."
 }
+# Locate 7z.exe (or install official package via winget if -AllowInstall is set).
+function Get-SevenZipExe {
+    param([switch]$AllowInstall)
+    $cands = New-Object System.Collections.Generic.List[string]
+    if ($env:ProgramFiles) { $cands.Add((Join-Path $env:ProgramFiles '7-Zip\7z.exe')) }
+    if (${env:ProgramFiles(x86)}) { $cands.Add((Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe')) }
+    $found = $cands | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if (-not $found) {
+        $c = Get-Command 7z.exe -ErrorAction SilentlyContinue
+        if ($c) { $found = $c.Source }
+    }
+    if (-not $found -and $AllowInstall) {
+        Write-Host '[INFO] 7-Zip (7z.exe) is needed for AES-256 encrypted backup/restore, but was not found.' -ForegroundColor Yellow
+        $answer = Read-Host 'Allow installing official 7zip.7zip via winget now? Type Y to install, or press Enter to cancel (N)'
+        if ($answer -notmatch '^[Yy]$') {
+            throw '7-Zip install declined by user. Install manually from https://www.7-zip.org/ and re-run.'
+        }
+        $wg = Get-Command winget.exe -ErrorAction SilentlyContinue
+        if (-not $wg) { throw 'winget is unavailable on this PC. Install 7-Zip manually from https://www.7-zip.org/ then re-run.' }
+        Write-Host '[INFO] Installing official 7zip.7zip package silently via winget...' -ForegroundColor Cyan
+        & $wg.Source install --id 7zip.7zip -e --silent --accept-source-agreements --accept-package-agreements --disable-interactivity | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "winget failed to install 7-Zip (exit code $LASTEXITCODE). Install manually from https://www.7-zip.org/." }
+        $afterCands = @(
+            (Join-Path $env:ProgramFiles '7-Zip\7z.exe'),
+            $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} '7-Zip\7z.exe' })
+        )
+        $found = $afterCands | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+        if (-not $found) {
+            $cg = Get-Command 7z.exe -ErrorAction SilentlyContinue
+            if ($cg) { $found = $cg.Source }
+        }
+    }
+    if (-not $found -or -not (Test-Path -LiteralPath $found)) {
+        throw '7-Zip (7z.exe) is required for AES-256 encrypted archives. Install from https://www.7-zip.org/ and re-run.'
+    }
+    return $found
+}
+
+function ConvertFrom-SecureStringPlain {
+    param([Security.SecureString]$Secure)
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
+    finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+}

@@ -105,7 +105,10 @@ if ((Test-Path -LiteralPath $authPath) -and (-not $Reconfigure)) {
     [System.IO.File]::WriteAllText($authPath, "$user`:$pass", $utf8NoBom)
     $pass = $null
     icacls "$authPath" /inheritance:r | Out-Null
-    icacls "$authPath" /grant:r "$env:USERNAME:F" "SYSTEM:F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'icacls inheritance step failed on nm_auth.txt.' }
+    icacls "$authPath" /grant:r "${env:USERNAME}:F" "SYSTEM:F" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'icacls grant step failed on nm_auth.txt.' }
+    $null = [System.IO.File]::ReadAllText($authPath)  # verify current user can still read it
     Write-Host '[OK] Credentials saved and ACL restricted to current user + SYSTEM.'
 }
 
