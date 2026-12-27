@@ -51,7 +51,18 @@ $expectedSha = ([string]$plat.checksum).ToLowerInvariant()
 $expectedSize = [int64]$plat.size
 $binPath = Join-Path $Build 'claude-linux-x64'
 $actualSize = (Get-Item -LiteralPath $binPath).Length
-$actualSha = (Get-FileHash -LiteralPath $binPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$shaObj = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $fs = [System.IO.File]::OpenRead($binPath)
+    try {
+        $hashBytes = $shaObj.ComputeHash($fs)
+    } finally {
+        $fs.Dispose()
+    }
+} finally {
+    $shaObj.Dispose()
+}
+$actualSha = ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
 
 if ($actualSize -ne $expectedSize -or $actualSha -ne $expectedSha) {
     throw "SHA256/size verification FAILED (expected $expectedSha size $expectedSize, got $actualSha size $actualSize). Do not build."

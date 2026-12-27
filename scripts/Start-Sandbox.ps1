@@ -58,9 +58,9 @@ try {
     $bizIP = ((& $DockerExe exec cc-claude sh -c 'curl -sS --max-time 20 https://api.ipify.org 2>/dev/null' | Out-String).Trim())
     if ($bizIP -ne $ExpectedIP) { throw "FAIL: business proxy exit IP '$bizIP' != '$ExpectedIP'" }
 
-    # 3. Anthropic reachability (anonymous 401 expected; 200/429 also prove connectivity).
-    $apiCode = ((& $DockerExe exec cc-claude sh -c 'curl -sS --max-time 20 -o /dev/null -w %{http_code} https://api.anthropic.com/v1/models 2>/dev/null' | Out-String).Trim())
-    if ($apiCode -notin @('200', '401', '429')) { throw "FAIL: Anthropic API via proxy returned unexpected status '$apiCode'" }
+    # 3. Health-check endpoint reachability (anonymous 401 expected; 200/429 also prove connectivity).
+    $apiCode = ((& $DockerExe exec cc-claude sh -c "curl -sS --max-time 20 -o /dev/null -w %{http_code} $($cfg.HealthCheckUrl) 2>/dev/null" | Out-String).Trim())
+    if ($apiCode -notin @('200', '401', '429')) { throw "FAIL: Health-check endpoint via proxy returned unexpected status '$apiCode'" }
 
     # 4. Structural checks.
     $insp = (& $DockerExe inspect cc-claude | ConvertFrom-Json)
@@ -88,7 +88,7 @@ try {
         passed = $true
         businessExitIP = $bizIP
         directNoProxyEgressBlocked = ($directCode -ne 0)
-        anthropicHttpStatus = $apiCode
+        healthHttpStatus = $apiCode
         businessNetworks = ($c.NetworkSettings.Networks.PSObject.Properties.Name -join ',')
         privileged = $c.HostConfig.Privileged
         readOnlyRoot = $c.HostConfig.ReadonlyRootfs

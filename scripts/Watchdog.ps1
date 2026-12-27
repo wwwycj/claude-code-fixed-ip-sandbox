@@ -52,14 +52,48 @@ function Test-GatewayRunning {
 }
 
 function Probe-Api {
+    $HealthUrl = $cfg.HealthCheckUrl
     if (-not (Test-GatewayRunning)) { return $false }
-    $code = (& $Docker exec cc-netgw sh -c "curl -sS --max-time 8 -x $Proxy -o /dev/null -w %{http_code} https://api.anthropic.com/v1/models 2>/dev/null" 2>$null | Out-String).Trim()
+    $code = (& $Docker exec cc-netgw sh -c "curl -sS --max-time 8 -x $Proxy -o /dev/null -w %{http_code} $HealthUrl 2>/dev/null" 2>$null | Out-String).Trim()
     return ($code -in @('200', '401', '429'))
 }
 
+# Query current exit IP once. Returns @{ Ip = '<valid IPv4/IPv6>' } or @{ Ip = $null } on timeout/non-IP body.
 function Probe-ExitIP {
-    if (-not (Test-GatewayRunning)) { return '' }
-    return ((& $Docker exec cc-netgw sh -c "curl -sS --max-time 10 -x $Proxy https://api.ipify.org 2>/dev/null" 2>$null | Out-String).Trim())
+    if (-not (Test-GatewayRunning)) { return @{ Ip = $null } }
+    $raw = ((& $Docker exec cc-netgw sh -c "curl -sS --max-time 8 -x $Proxy https://api.ipify.org 2>/dev/null" 2>$null | Out-String).Trim())
+    $parsed = $null
+    $valid = ($raw.Length -gt 0 -and $raw.Length -lt 64 -and [System.Net.IPAddress]::TryParse($raw, [ref]$parsed))
+    if ($valid) { return @{ Ip = $raw } }
+    return @{ Ip = $null }
+}
+
+# Classify exit IP state to avoid false quarantine on transient probe-site hiccups:
+# - Exact expected IP         -> 'OK'
+# - Different valid IP        -> 'Mismatch' (immediate quarantine, real IP drift)
+# - Timeout / non-IP response -> retry up to MaxAttempts with RetryDelaySec between tries; all-fail -> 'ProbeFail'
+# Optional -Fetcher scriptblock allows offline unit testing of the exact decision logic without network calls.
+function Get-ExitIPState {
+    param(
+        [int]$MaxAttempts = 3,
+        [int]$RetryDelaySec = 3,
+        [scriptblock]$Fetcher = $null
+    )
+    $attempt = 0
+    while ($attempt -lt $MaxAttempts) {
+        $attempt++
+        $r = if ($Fetcher) { & $Fetcher $attempt } else { Probe-ExitIP }
+        $val = ''
+        if ($null -ne $r) { $val = [string]$r['Ip'] }
+        $parsed = $null
+        $isIP = ($val.Length -gt 0 -and [System.Net.IPAddress]::TryParse($val, [ref]$parsed))
+        if ($isIP) {
+            if ($val -eq $ExpectedIP) { return @{ Status = 'OK'; Observed = $val; Attempts = $attempt } }
+            return @{ Status = 'Mismatch'; Observed = $val; Attempts = $attempt }
+        }
+        if ($attempt -lt $MaxAttempts) { Start-Sleep -Seconds $RetryDelaySec }
+    }
+    return @{ Status = 'ProbeFail'; Observed = ''; Attempts = $attempt }
 }
 
 Write-Log 'Watchdog started (config-driven).'
@@ -88,9 +122,13 @@ while ($true) {
 
     $tick++
     if ($tick % 2 -eq 1) {
-        $ip = Probe-ExitIP
-        if ($ip -ne $ExpectedIP) {
-            Invoke-Quarantine "Exit IP mismatch or probe failure: got '$ip', expected '$ExpectedIP'"
+        $st = Get-ExitIPState -MaxAttempts 3 -RetryDelaySec 3
+        if ($st.Status -eq 'Mismatch') {
+            Invoke-Quarantine "Exit IP mismatch: got '$($st.Observed)', expected '$ExpectedIP'"
+            continue
+        }
+        if ($st.Status -eq 'ProbeFail') {
+            Invoke-Quarantine "Exit IP probe failed 3 consecutive times (timeout/non-IP); expected '$ExpectedIP'"
             continue
         }
     }

@@ -16,6 +16,7 @@ function Get-SandboxConfig {
         ExpectedExitIP       = ''
         UnderlayAdapterName  = ''
         DockerExe            = 'docker'
+        HealthCheckUrl       = 'https://api.anthropic.com/v1/models'
         InternalProxyUrl     = 'http://172.31.240.2:18080'
     }
 
@@ -32,6 +33,7 @@ function Get-SandboxConfig {
             'EXPECTED_EXIT_IP'       { $cfg.ExpectedExitIP = $v }
             'UNDERLAY_ADAPTER_NAME'  { $cfg.UnderlayAdapterName = $v }
             'DOCKER_EXE'             { if ($v) { $cfg.DockerExe = $v } }
+            'HEALTH_CHECK_URL'       { if ($v) { $cfg.HealthCheckUrl = $v } }
         }
     }
 
@@ -52,4 +54,53 @@ function Get-SandboxConfig {
     }
 
     return $cfg
+}
+# Ensure Docker Desktop daemon is reachable; launch Docker Desktop if needed and wait.
+# Uses Start-Process with file redirection to avoid PS 5.1 NativeCommandError on native stderr.
+function Ensure-DockerRunning {
+    param([string]$DockerExe, [int]$TimeoutSeconds = 150)
+
+    function Test-DockerDaemon([string]$exe) {
+        $tmpOut = Join-Path $env:TEMP ('cc_docker_info_' + [guid]::NewGuid().ToString('N') + '.out')
+        $tmpErr = Join-Path $env:TEMP ('cc_docker_info_' + [guid]::NewGuid().ToString('N') + '.err')
+        try {
+            $p = Start-Process -FilePath $exe -ArgumentList @('info', '--format', '{{.ServerVersion}}') -PassThru -Wait -RedirectStandardOutput $tmpOut -RedirectStandardError $tmpErr -ErrorAction SilentlyContinue
+            return ($p -and $p.ExitCode -eq 0)
+        } catch {
+            return $false
+        } finally {
+            Remove-Item -LiteralPath $tmpOut -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $tmpErr -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    if (Test-DockerDaemon $DockerExe) { return }
+
+    Write-Host '[INFO] Docker daemon not ready. Launching Docker Desktop and waiting (up to 150s)...'
+    $candidates = @()
+    if ($DockerExe -and (Test-Path -LiteralPath $DockerExe)) {
+        $resBin = Split-Path -Parent $DockerExe
+        $resDir = Split-Path -Parent $resBin
+        $dockerRoot = Split-Path -Parent $resDir
+        $candidates += (Join-Path $dockerRoot 'Docker Desktop.exe')
+    }
+    $candidates += (Join-Path $env:ProgramFiles 'Docker\Docker\Docker Desktop.exe')
+    if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Docker\Docker\Docker Desktop.exe') }
+
+    $ddExe = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if (-not $ddExe) {
+        throw 'Docker daemon is not running and Docker Desktop.exe could not be located. Start Docker Desktop manually first.'
+    }
+
+    Start-Process -FilePath $ddExe | Out-Null
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds 3
+        if (Test-DockerDaemon $DockerExe) {
+            Start-Sleep -Seconds 3
+            Write-Host '[INFO] Docker daemon is ready.'
+            return
+        }
+    }
+    throw "Docker daemon did not become ready within $TimeoutSeconds seconds. Open Docker Desktop and check WSL status."
 }
