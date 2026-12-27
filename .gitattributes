@@ -1,0 +1,5 @@
+# Force LF on shell and Python scripts so Linux containers run them cleanly on Windows hosts.
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.ps1 text eol=crlf

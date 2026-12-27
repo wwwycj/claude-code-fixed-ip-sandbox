@@ -1,0 +1,27 @@
+# Secrets and local configuration (NEVER commit)
+.env
+secrets/nm_auth.txt
+build/proxy.env
+
+# Downloaded large binary and generated metadata
+build/claude-linux-x64
+build/claude-linux-x64.part
+build/manifest.json
+build/VERSION
+build/install.sh
+
+# Runtime state, locks, logs, workspace contents
+QUARANTINE.lock
+logs/
+workspace/
+baseline/
+downloads/
+private-backup*/
+
+# OS / editor noise
+__pycache__/
+*.pyc
+*.png
+*.log
+.DS_Store
+Thumbs.db

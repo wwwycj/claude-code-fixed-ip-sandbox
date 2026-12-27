@@ -1,0 +1,86 @@
+name: claude-sandbox
+
+secrets:
+  nm_auth:
+    file: ./secrets/nm_auth.txt
+
+networks:
+  cc_internal:
+    internal: true
+    ipam:
+      config:
+        - subnet: 172.31.240.0/24
+  cc_egress:
+    internal: false
+    ipam:
+      config:
+        - subnet: 172.31.241.0/24
+
+volumes:
+  claude_config:
+    name: cc-claude-config
+
+services:
+  netgw:
+    image: cc-netgw:1.0
+    container_name: cc-netgw
+    restart: "no"
+    pull_policy: never
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp:size=32m]
+    networks:
+      cc_internal:
+        ipv4_address: 172.31.240.2
+      cc_egress:
+        ipv4_address: 172.31.241.2
+    environment:
+      UPSTREAM_PROXY_IP: ${UPSTREAM_PROXY_IP}
+      UPSTREAM_PROXY_PORT: ${UPSTREAM_PROXY_PORT:-48112}
+    secrets:
+      - nm_auth
+    mem_limit: 256m
+    pids_limit: 64
+    sysctls:
+      - net.ipv4.ip_forward=0
+
+  claude:
+    image: cc-claude:1.0
+    container_name: cc-claude
+    hostname: desktop-us01
+    restart: "no"
+    pull_policy: never
+    user: "10002:10002"
+    networks:
+      - cc_internal
+    volumes:
+      - type: bind
+        source: ./workspace
+        target: /workspace
+      - type: volume
+        source: claude_config
+        target: /home/claude/.claude
+    environment:
+      HTTP_PROXY: http://172.31.240.2:18080
+      HTTPS_PROXY: http://172.31.240.2:18080
+      http_proxy: http://172.31.240.2:18080
+      https_proxy: http://172.31.240.2:18080
+      NO_PROXY: ""
+      no_proxy: ""
+      DISABLE_AUTOUPDATER: "1"
+      TZ: America/Chicago
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      LC_MESSAGES: en_US.UTF-8
+      HOME: /home/claude
+      CLAUDE_CONFIG_DIR: /home/claude/.claude
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    read_only: true
+    tmpfs: [/tmp:size=256m, /home/claude/.cache:size=256m]
+    mem_limit: 4g
+    pids_limit: 256
+    stdin_open: true
+    tty: true

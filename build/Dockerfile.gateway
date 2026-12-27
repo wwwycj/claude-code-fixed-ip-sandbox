@@ -1,0 +1,13 @@
+FROM debian:bookworm-slim
+
+RUN --mount=type=secret,id=proxy_env \
+    set -a; . /run/secrets/proxy_env; set +a; \
+    apt-get -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 update && \
+    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 -o Acquire::http::Dl-Limit=1500 -o Acquire::http::Timeout=20 install -y --no-install-recommends python3 iptables curl ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
+
+COPY gateway_proxy.py /usr/local/sbin/gateway_proxy.py
+COPY gateway_entry.sh /usr/local/sbin/gateway_entry.sh
+RUN chmod 0755 /usr/local/sbin/gateway_proxy.py /usr/local/sbin/gateway_entry.sh
+
+ENTRYPOINT ["/usr/local/sbin/gateway_entry.sh"]

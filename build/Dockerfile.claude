@@ -1,0 +1,39 @@
+FROM debian:bookworm-slim
+
+RUN --mount=type=secret,id=proxy_env \
+    set -a; . /run/secrets/proxy_env; set +a; \
+    apt-get -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 update && \
+    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -o Acquire::http::Pipeline-Depth=0 -o Acquire::http::Dl-Limit=1500 -o Acquire::http::Timeout=20 install -y --no-install-recommends \
+      ca-certificates curl git python3 libstdc++6 libgcc-s1 tzdata locales procps bash less && \
+    rm -rf /var/lib/apt/lists/*
+
+# Official native binary pre-downloaded from the official release channel via the upstream proxy and SHA256-verified.
+COPY claude-linux-x64 /usr/local/bin/claude
+COPY settings.json /etc/claude-code/settings-seed.json
+
+RUN chmod 0755 /usr/local/bin/claude && \
+    sed -i 's/^# *en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen && \
+    locale-gen en_US.UTF-8 && \
+    printf 'LANG=en_US.UTF-8\nLC_ALL=en_US.UTF-8\n' > /etc/default/locale && \
+    ln -sf /usr/share/zoneinfo/America/Chicago /etc/localtime && \
+    echo 'America/Chicago' > /etc/timezone && \
+    groupadd -g 10002 claude && \
+    useradd -m -u 10002 -g 10002 -s /bin/bash claude && \
+    mkdir -p /workspace /home/claude/.claude /home/claude/.cache && \
+    cp /etc/claude-code/settings-seed.json /home/claude/.claude/settings.json && \
+    chown -R claude:claude /home/claude /workspace && \
+    chmod 0700 /home/claude/.claude && \
+    chmod 0600 /home/claude/.claude/settings.json
+
+ENV HOME=/home/claude \
+    CLAUDE_CONFIG_DIR=/home/claude/.claude \
+    DISABLE_AUTOUPDATER=1 \
+    TZ=America/Chicago \
+    LANG=en_US.UTF-8 \
+    LC_ALL=en_US.UTF-8 \
+    LC_MESSAGES=en_US.UTF-8
+
+USER 10002:10002
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/claude"]
+CMD []
