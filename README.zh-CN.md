@@ -4,7 +4,7 @@
 
 一句话说清这个仓库是干嘛的：**让你在中国大陆也能正常用官方正版 Claude Code，同时尽量别因为网络和环境问题被官方风控盯上、把号“抬”了。**
 
-这里的“被抬”，就是大家平时说的号被风控盯上：用着用着弹验证、提示异常、限流，严重的直接封号。我们自己的号也得吃饭，所以做了这套东西，在主力机上实打实跑了很久，把踩过的坑都填平了，连一键脚本也给你写好了。
+这里的“被抬”，就是大家平时说的号被风控盯上：用着用着弹验证、提示异常、限流，严重的直接封号。我们自己平时也在用，所以把踩过的坑都填平了，连一键脚本也给你写好了。
 
 顺带说一句：**这个笼子虽然是为了 Claude Code 搭的，但装别的 AI 工具也一样好用。** Codex CLI、Gemini CLI、Aider 这类命令行 AI 都能直接放进同一个“固定 IP 防直连房间”里跑，具体怎么放后面第 5 节专门写了。
 
@@ -81,7 +81,7 @@
 
 ### 3.1 开始前，确认这几样东西已经就位
 
-1. **Windows 10 / 11 64 位电脑**，BIOS 里开了 **VT-x 虚拟化**（Intel 叫 `Intel Virtualization Technology`，AMD 叫 SVM；注意不是 VT-d）。改完正常热重启保存就行。**华硕老板子提醒一句**：有些板子冷拔电源线会丢 BIOS 设置（时间回跳、UEFI 被重置），改完 BIOS 别拔电源线、别关插排，热重启最稳。
+1. **Windows 10 / 11 64 位电脑**，BIOS 里开了 **VT-x 虚拟化**（Intel 叫 `Intel Virtualization Technology`，AMD 叫 SVM；注意不是 VT-d）。改完按 F10 保存并正常热重启即可。
 2. **现代版 WSL 2**。用管理员身份打开 PowerShell（开始菜单右键 Windows PowerShell (管理员)），跑这两行：
    ```powershell
    wsl --update --web-download
@@ -90,8 +90,8 @@
    跑完重启一次电脑。如果老 Win10 报 `WSL update required` 或 `wsl --version` 不认识，基本就是系统自带老版 WSL 的问题，上面这两条命令就是专门治它的。
 3. **Docker Desktop** 已安装（WSL2 后端）。装 C 盘还是别的盘都行，比如装 D 盘可以用官方安装器：
    ```powershell
-   # 示例：程序装 D:\Docker\Docker，虚拟磁盘放 D:\Docker\wsl
-   # "Docker Desktop Installer.exe" install --quiet --installation-dir="D:\Docker\Docker" --wsl-default-data-root="D:\Docker\wsl" --backend=wsl-2
+   # 示例（安装目录和虚拟磁盘位置可按需修改）：
+   # "Docker Desktop Installer.exe" install --quiet --installation-dir="D:\Apps\Docker" --wsl-default-data-root="D:\Apps\Docker\wsl" --backend=wsl-2
    ```
    第一次先手动打开 Docker Desktop 让它初始化好（任务栏小鲸鱼图标不动了再点）。建议给 Docker 分 4 核 CPU、6GB 内存左右。
 4. **一个独享静态 IP 的代理**，要支持 HTTP `CONNECT` 和 `用户名:密码` 认证（Basic Auth）。买的时候看清楚是“独享静态 IP / Static ISP / Dedicated IP”，别买成动态轮换或多人共享池。记好四样东西：**IP、端口、用户名、密码**。
@@ -185,7 +185,7 @@ git clone https://github.com/wwwycj/claude-code-fixed-ip-sandbox.git D:\claude-s
 
 ```powershell
 # 如果 docker 已经在系统 PATH 里，直接把路径改成 "docker"
-$docker = "D:\Docker\Docker\resources\bin\docker.exe"
+$docker = "C:\Program Files\Docker\Docker\resources\bin\docker.exe"
 $k = Read-Host "Paste ANTHROPIC_API_KEY (input hidden)" -AsSecureString
 $plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($k))
 & $docker exec -it -e ANTHROPIC_API_KEY=$plain -e ANTHROPIC_AUTH_TOKEN= -u 10002:10002 -w /workspace cc-claude /usr/local/bin/claude
@@ -332,7 +332,7 @@ UPSTREAM_PROXY_IP=203.0.113.10
 UPSTREAM_PROXY_PORT=48112
 EXPECTED_EXIT_IP=203.0.113.10
 UNDERLAY_ADAPTER_NAME=YourTunnelName
-DOCKER_EXE=D:/Docker/Docker/resources/bin/docker.exe
+DOCKER_EXE=C:/Program Files/Docker/Docker/resources/bin/docker.exe
 ```
 
 每个字段啥意思：
@@ -441,7 +441,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Enter-Claude.ps1"
 
 ```powershell
 # 把路径换成你 docker.exe 的真实路径；在 PATH 里就直接 $docker = "docker"
-$docker = "D:\Docker\Docker\resources\bin\docker.exe"
+$docker = "C:\Program Files\Docker\Docker\resources\bin\docker.exe"
 
 # 1. 看业务容器出口 IP（必须是你独享的那个固定 IP）：
 & $docker exec cc-claude curl -sS https://api.ipify.org
@@ -514,7 +514,7 @@ $docker = "D:\Docker\Docker\resources\bin\docker.exe"
 │   ├── gateway_proxy.py         # 降权到 uid 10001 的 HTTP CONNECT 代理，只连上游 IP 并注入 Basic 认证
 │   └── settings.json            # 预置 Claude 设置：关闭自动更新
 ├── scripts/
-│   ├── Common.ps1               # 公共函数：按 UTF-8 读 .env、拉起 Docker、定位或询问安装 7-Zip
+│   ├── Common.ps1               # 公共函数：按 UTF-8 读 .env、拉起 Docker、7-Zip 定位与加密支持
 │   ├── OneClick-Setup.ps1       # 一键安装引导主逻辑（已有配置默认不覆盖，重配先备份）
 │   ├── OneClick-Start.ps1       # 一键启动主逻辑（通不过检查绝不打开 Claude；可选 -SkipEnter 只启动不进窗口）
 │   ├── Fetch-ClaudeBinary.ps1   # 下载官方二进制和清单，纯 .NET 核对 SHA-256 与字节数
@@ -577,15 +577,6 @@ $docker = "D:\Docker\Docker\resources\bin\docker.exe"
 - 密码至少 **8 位**，输入时黑框里**一个字符都不会显示**（连星号都没有），这是正常的，输完回车就行；第一次输完会让你再输一遍确认。
 - **密码一定要记牢，忘了没有任何办法找回**：AES-256 没有后门，谁也解不开。别设 `12345678`，建议设一句自己记得住的英文词组加数字。密码也不要和压缩包存在同一个公开网盘文件夹里。
 
-#### 如果电脑没装 7-Zip 会怎样？
-
-第一次运行 `Backup-Sandbox.cmd` 或 `Restore-Sandbox.cmd` 时，如果脚本没找到 7-Zip，它会先停下来问你一句话（英文）：
-
-`Allow installing official 7zip.7zip via winget now? Type Y to install, or press Enter to cancel (N)`
-
-- 输入 **`Y`** 再回车：才允许用系统自带的 `winget` 静默安装官方 7-Zip（`7zip.7zip`），装完自动接着干活。
-- **直接按回车**（或输入别的）：拒绝安装，脚本直接退出并提示你去官网 `https://www.7-zip.org/` 自己下载安装。**绝不会不声不响偷装软件。**
-
 #### 怎么做备份？
 
 1. 建议先双击 `Stop-Claude.cmd` 把沙箱停干净（不停也能备份，脚本会用只读方式导出数据卷快照，但停了最干净）。
@@ -607,7 +598,7 @@ $docker = "D:\Docker\Docker\resources\bin\docker.exe"
 
 **如果是一台全新的电脑，请按下面顺序来：**
 
-1. 在新电脑上装好 **Docker Desktop** 和 **7-Zip**（7-Zip 也可以让脚本问的时候按 Y 自动装），把本仓库下载/克隆好（比如放在 `D:\claude-sandbox`）。
+1. 在新电脑上装好 **Docker Desktop** 和 **7-Zip**（官网 `https://www.7-zip.org/`），把本仓库下载/克隆好（比如放在 `D:\claude-sandbox`）。
 2. 先在新电脑跑一遍 `OneClick-Setup.cmd`。
    - 有人要问：“我都要还原老电脑的配置了，为啥还要先装一遍？”
    - 原因很实在：还原脚本只负责搬**配置和登录数据**，它不负责构建 Docker 镜像。你得先靠 `OneClick-Setup.cmd` 把两个镜像（`cc-claude:1.0`、`cc-netgw:1.0`）构建出来、把系统看门狗注册好。这一步**不会往容器里塞任何 Claude 账号**，跑完只是验证新电脑网络环境没问题。跑完双击一次 `Stop-Claude.cmd` 把它停掉。

@@ -76,7 +76,7 @@ In the repository root you'll find three plain Windows batch files. You never ha
 
 ### 3.1 What you need before running setup
 
-1. **Windows 10 / 11 64-bit** with hardware virtualization enabled in BIOS (`Intel Virtualization Technology` / VT-x = `Enabled`, or AMD SVM — not VT-d). Save with F10 and do a normal warm reboot. On some older ASUS boards (CMOS reset quirk), avoid cutting AC power right after changing BIOS settings.
+1. **Windows 10 / 11 64-bit** with hardware virtualization enabled in BIOS (`Intel Virtualization Technology` / VT-x = `Enabled`, or AMD SVM — not VT-d). Save with F10 and do a normal warm reboot.
 2. **Modern WSL 2** (supports `wsl --version`). In an **Administrator PowerShell** window:
    ```powershell
    wsl --update --web-download
@@ -85,8 +85,8 @@ In the repository root you'll find three plain Windows batch files. You never ha
    Reboot once afterward if you upgraded the inbox WSL version.
 3. **Docker Desktop** with the WSL2 backend installed. Start it once manually and wait until the whale icon is steady before running setup (after that, our scripts will start it automatically). You can install it on another drive, e.g.:
    ```powershell
-   # Example: app in D:\Docker\Docker, WSL data disk in D:\Docker\wsl
-   # "Docker Desktop Installer.exe" install --quiet --installation-dir="D:\Docker\Docker" --wsl-default-data-root="D:\Docker\wsl" --backend=wsl-2
+   # Example with custom install/data paths (adjust as needed):
+   # "Docker Desktop Installer.exe" install --quiet --installation-dir="D:\Apps\Docker" --wsl-default-data-root="D:\Apps\Docker\wsl" --backend=wsl-2
    ```
    Give Docker roughly 4 CPUs and 6 GB RAM.
 4. A **dedicated static HTTP proxy** that supports `CONNECT` and `username:password` (Basic) auth. Have its **IP, port, username, and password** ready.
@@ -500,7 +500,7 @@ We reviewed three mainstream options before building this, and none met all thre
 │   ├── gateway_proxy.py         # Non-root (uid 10001) HTTP CONNECT relay with Basic upstream auth
 │   └── settings.json            # Seed settings disabling auto-updater
 ├── scripts/
-│   ├── Common.ps1               # UTF-8 .env reader + Ensure-DockerRunning + 7-Zip locator (asks before winget install)
+│   ├── Common.ps1               # UTF-8 .env reader + Ensure-DockerRunning + 7-Zip locator
 │   ├── OneClick-Setup.ps1       # Initial setup logic (never overwrites .env/creds unless -Reconfigure, backs up first)
 │   ├── OneClick-Start.ps1       # Fail-closed launcher (-SkipEnter starts sandbox without interactive window)
 │   ├── Fetch-ClaudeBinary.ps1   # Downloads official binary + manifest, pure .NET SHA-256/size check
@@ -571,15 +571,6 @@ Be clear on the scope so you don't assume everything got packed:
 - Password must be at least **8 characters**. When typing it in the black console window, **nothing shows on screen** (no dots, no asterisks) — that is normal. Type it (or paste and press Enter), then type it a second time to confirm.
 - **Lose the password and nobody can open it.** There is no recovery backdoor in AES-256. Don't use `12345678`; pick a passphrase you'll remember. Also never send the `.7z` archive and its password in the same chat message or store them together in a public cloud folder.
 
-#### What if 7-Zip isn't installed yet?
-
-The first time you run `Backup-Sandbox.cmd` or `Restore-Sandbox.cmd` on a PC without 7-Zip, the script stops and asks (in English):
-
-`Allow installing official 7zip.7zip via winget now? Type Y to install, or press Enter to cancel (N)`
-
-- Type **`Y`** and press Enter: it installs the official `7zip.7zip` package quietly via Windows' built-in `winget`, then continues your backup/restore.
-- Just **press Enter** (or type anything other than Y): it **cancels without installing anything**, tells you to download 7-Zip from `https://www.7-zip.org/`, and exits. It never silently downloads and installs software behind your back.
-
 #### Making a backup
 
 1. Optional but tidy: double-click `Stop-Claude.cmd` first (the backup works either way — it reads the volume via a temporary offline read-only container — but a stopped state is cleanest).
@@ -599,7 +590,7 @@ The first time you run `Backup-Sandbox.cmd` or `Restore-Sandbox.cmd` on a PC wit
 
 **If PC B is a brand-new computer, do it in this exact order:**
 
-1. On PC B, install **Docker Desktop** and get this repo onto it (e.g., `D:\claude-sandbox`). You can install 7-Zip yourself or press `Y` when the restore script offers to install it.
+1. On PC B, install **Docker Desktop** and **7-Zip** (official site: `https://www.7-zip.org/`), and get this repo onto it (e.g., `D:\claude-sandbox`).
 2. Run **`OneClick-Setup.cmd` once on PC B** first.
    - *Why run setup if I'm about to overwrite the config with my backup?*
    - Because the restore script moves **config and login data**, not Docker images. Setup builds the two required images (`cc-claude:1.0` and `cc-netgw:1.0`) and registers the watchdog. `compose.yaml` uses fixed image names with `pull_policy: never` and no build section, so `Start-Sandbox.ps1` expects those images to already exist. Setup injects **no Claude account identity** — it only builds and verifies an anonymous sandbox. Once it finishes, double-click `Stop-Claude.cmd` to stop it.
