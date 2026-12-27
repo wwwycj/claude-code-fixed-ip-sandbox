@@ -1,435 +1,527 @@
-# Claude Code Fixed-IP Fail-Closed Sandbox
+# Claude Code Fixed-IP Fail-Closed Sandbox (US environment, China-friendly setup)
 
-[简体中文详细说明](README.zh-CN.md) | **English**
+[English](README.md) | [简体中文详细说明](README.zh-CN.md)
 
-A Docker-based sandbox on Windows (Docker Desktop + WSL2) for running **Claude Code** with:
+**The short version:** this project runs the official, unmodified **Claude Code** CLI on Windows (Docker Desktop + WSL2) with a **single fixed dedicated proxy IP** and a **strict "if the link looks wrong, stop the container and never touch your home broadband" rule**. It also gives your Claude sessions a clean US English runtime (`en_US.UTF-8`, US Central timezone `America/Chicago`, neutral hostname, auto-updates off).
 
-- **One fixed exit IP**: all business traffic exits exclusively through a single upstream HTTP proxy (`UPSTREAM_PROXY_IP:UPSTREAM_PROXY_PORT`) with Basic authentication. The exit IP is verified to match an expected IP; any drift or probe failure stops the business container.
-- **Hard fail-closed network isolation**: the business container sits only on an `internal: true` Docker bridge with **no default gateway route** and cannot reach the internet directly. The gateway container locks its own egress with `iptables` so its only allowed outbound non-loopback destination is the upstream proxy IP and port. It never falls back to the host's home broadband or direct WAN.
-- **Optional encrypted underlay transport**: a host-level TUN tunnel client adapter can carry the connection to the upstream proxy IP. Websites still see only your upstream static proxy IP (never the tunnel client's exit IP); the underlay only encrypts the transport leg between your PC and the upstream proxy endpoint.
-- **Pure US environment inside the container**: `en_US.UTF-8` locale, `America/Chicago` timezone (Dallas time, matching a US central exit IP; change if your proxy is elsewhere), `hostname = desktop-us01`, US 12-hour `AM/PM` date formatting, and an ASCII-only runtime environment. All scripts and code files are pure ASCII and run under **Windows PowerShell 5.1 (`powershell.exe`)** and PowerShell 7.
-- **Anonymous by default**: built and verified without an Anthropic account, OAuth token, or API key. Identity injection is a deliberate, separate step you perform after testing.
-- **External Windows watchdog**: runs as a Windows Scheduled Task outside Docker (`SYSTEM` account, system `powershell.exe`) so the sandboxed process cannot stop or tamper with it. On link loss or IP mismatch it writes `QUARANTINE.lock` and stops the business container; manual restarts stay blocked until an explicit verified recovery.
+We built it specifically for people running Claude from **mainland China** who are tired of losing accounts to platform risk control ("getting your account banned/flagged/locked out" — often called *"getting banned / lifted"* in Chinese user communities).
+
+Although it was built around Claude Code, **the sandbox itself is model-agnostic**: Codex CLI, Gemini CLI, Aider, and other CLI-based AI tools can run inside the same fixed-IP, no-direct-egress environment (see Section 5).
+
+> Let's be honest up front: **no tool can guarantee 100% protection against a ban.** Anthropic doesn't publish its risk-scoring rules. Your account history, payment card, billing region, and usage behavior all matter, and are outside any network sandbox's control. What this repo controls is **network and runtime consistency**: a fixed exit IP, zero fallback to your real home IP, no messy cross-border dropouts, and a clean US locale inside the container — so you stop giving the automated risk systems easy red flags for free.
 
 ---
 
-## 1. Architecture
+## 1. Why this exists: how people get their Claude accounts flagged from China
+
+Most bans we see people complain about aren't triggered by what they typed in a prompt. They're triggered by sloppy network and login hygiene:
+
+1. **Your IP jumps all over the map.**
+   Cheap VPNs and shared proxy pools love rotating or load-balancing nodes. One minute you hit Anthropic from Los Angeles, ten minutes later from Singapore, then another state. To a risk engine, that looks like a stolen account or shared credentials.
+
+2. **Shared exit IPs mean guilt by association.**
+   On a crowded public proxy node, hundreds of accounts share one exit IP. If a few of them run bulk signups, card fraud, or abusive automation, that IP gets marked as dirty and everyone behind it gets dragged along. A **dedicated static IP** (one you alone use and that never rotates) avoids this.
+
+3. **The tunnel hiccups and your real home broadband IP leaks (the big one).**
+   When a proxy client freezes, disconnects, or fails to cover a route, Claude Code's retry logic may fall back to your direct connection. Anthropic's servers suddenly see a mainland China residential IP hitting the API. Once that mismatch happens, earlier precautions don't help much.
+
+4. **Plaintext upstream proxy ports get reset mid-stream across borders.**
+   Many dedicated static ISP proxies give you a **plaintext HTTP / SOCKS5 port** (no TLS wrapper on the proxy socket itself). In real testing from mainland home broadband, small requests often work — so tests look fine — but sustained cross-border streams (large downloads or long streaming LLM responses) get hit by TCP resets. Constant disconnects and retries look abnormal and make Claude Code painful to use.
+
+5. **US exit IP, but Chinese locale, Chinese timezone, and mismatched host fingerprint.**
+   A Dallas IP paired with `zh-CN` locale and `Asia/Shanghai` container timezone is an unnecessary inconsistency. Cleaning up the container's locale and timezone costs nothing and makes the runtime look like a normal US desktop.
+
+This sandbox is built around neutralizing those five specific risks.
+
+---
+
+## 2. How it protects you (plain-language overview)
+
+There are **four layers of protection**, plus an optional encrypted underlay tunnel for transport:
+
+- **Layer 1: The Claude container has no physical path to the internet.**
+  `cc-claude` sits only on a Docker `internal: true` network. It has **no default gateway** in its routing table. Even if a process inside runs `unset HTTP_PROXY` and tries to dial out directly, packets simply have nowhere to go. Every startup explicitly tests that direct egress **fails**.
+- **Layer 2: The gateway only talks to your one fixed upstream IP.**
+  Outbound traffic goes through `cc-netgw` to the local proxy at `172.31.240.2:18080`. The gateway itself runs an `iptables` `OUTPUT` policy that drops everything to non-loopback destinations **except your `UPSTREAM_PROXY_IP:UPSTREAM_PROXY_PORT`**. Proxy credentials live only in the gateway (mounted as a Docker secret file), not in the business container's environment or image layers.
+- **Layer 3: A watchdog on Windows outside Docker acts as a bouncer that never sleeps.**
+  A Windows Scheduled Task (`ClaudeSandboxWatchdog`, running as `SYSTEM`) checks the link roughly every 10 seconds: Is the tunnel adapter up and carrying the route to the upstream IP? Does the exit-IP check return **exactly** `EXPECTED_EXIT_IP`? Does the health-check URL (`HEALTH_CHECK_URL`, default `https://api.anthropic.com/v1/models`) return `200`/`401`/`429`? To avoid false shutdowns when a third-party IP lookup site hiccups, a **different valid IP** triggers immediate quarantine, while **timeouts or non-IP responses** (e.g., an HTML rate-limit page) are retried every 3 seconds and only quarantine after 3 failed attempts in a row.
+  If anything fails, the watchdog writes a persistent **`QUARANTINE.lock`** file and stops `cc-claude` within seconds. While the lock exists, even a manual `docker start cc-claude` gets stopped again within ~5 seconds. It **never auto-clears the lock** when the network comes back — you have to verify the link and run recovery. No flapping-link silent reconnects.
+- **Layer 4: A clean US runtime profile inside the container — and nowhere else.**
+  Inside `cc-claude` you get `LANG=en_US.UTF-8`, `LC_ALL=en_US.UTF-8`, timezone `America/Chicago` (12-hour AM/PM clock), hostname `desktop-us01`, non-root user `uid=10002`, read-only root filesystem, and `DISABLE_AUTOUPDATER=1` so the SHA-256-verified binary never silently replaces itself. **Your Windows host stays in Chinese with your normal clock if you want it that way.** Docs are written for humans and never mounted into the container.
+
+### Why add an encrypted underlay tunnel?
+
+If your ISP connection to the plaintext upstream proxy port gets reset mid-stream, route the connection to `UPSTREAM_PROXY_IP:PORT` through a **TUN-mode encrypted tunnel client** on Windows (set its adapter name as `UNDERLAY_ADAPTER_NAME` in `.env`):
 
 ```text
-+--------------------- Windows Host (WSL2 / Docker Desktop) ---------------------+
-|  External Watchdog (Windows Scheduled Task, powershell.exe, outside Docker)     |
-|     - checks underlay TUN adapter + route to UPSTREAM_PROXY_IP                  |
-|     - checks exit IP via gateway proxy == EXPECTED_EXIT_IP                      |
-|     - checks Anthropic API reachability via gateway proxy                       |
-|     - on failure: writes QUARANTINE.lock + docker stop cc-claude                |
-|                                                                                |
-|  +---------------- cc-claude (business, uid 10002) ----------------+            |
-|  |  Claude Code native binary (linux-x64, official SHA-256 verified) |            |
-|  |  locale: en_US.UTF-8   TZ: America/Chicago   host: desktop-us01   |            |
-|  |  HTTP_PROXY=http://172.31.240.2:18080 (NO_PROXY empty)            |            |
-|  |  Network: ONLY cc_internal (internal: true, 172.31.240.0/24)      |            |
-|  |  /proc/net/route has NO default gateway -> direct internet = fail|            |
-|  |  read_only rootfs, cap_drop ALL, no-new-privileges, no docker.sock|            |
-|  +-------------------------+----------------------------------------+            |
-|                            | HTTP CONNECT / plain HTTP to 172.31.240.2:18080     |
-|                            v (no upstream credentials inside this container)     |
-|  +---------------- cc-netgw (gateway, proxy drops to uid 10001) ----+            |
-|  |  Local proxy listener on 172.31.240.2:18080 (3600s idle timeout) |            |
-|  |  Auth file mounted ONLY here as Docker secret /run/secrets/nm_auth|            |
-|  |  iptables OUTPUT policy = DROP                                   |            |
-|  |    ALLOW tcp -> $UPSTREAM_PROXY_IP : $UPSTREAM_PROXY_PORT ONLY     |            |
-|  |  IPv6 INPUT/FORWARD/OUTPUT = DROP; ip_forward = 0                 |            |
-|  +-------------------------+----------------------------------------+            |
-|                            |                                                      |
-|             cc_egress (172.31.241.0/24, only gateway attached)                   |
-|                            |                                                      |
-+----------------------------|----------------------------------------------------+
-                             v
-        [ Optional Underlay TUN Adapter on Host: UNDERLAY_ADAPTER_NAME ]
-                             |  (encrypted transport leg to upstream IP)
-                             v
-                  UPSTREAM_PROXY_IP:UPSTREAM_PROXY_PORT
-                  (HTTP proxy with CONNECT + Basic auth)
-                             |
-                             v
-                 Internet / api.anthropic.com
-                 (sees ONLY the upstream fixed IP)
+Windows host
+  -> encrypted TUN tunnel (only transports the TCP stream to UPSTREAM_PROXY_IP:PORT)
+  -> your upstream static dedicated proxy (HTTP CONNECT + Basic auth)
+  -> api.anthropic.com (sees ONLY your fixed upstream IP, never the tunnel node's IP)
 ```
 
-### Key components and why they are separated
-
-- **Business container (`cc-claude`)**: runs as non-root `uid=10002`. It only has the internal proxy URL (`http://172.31.240.2:18080`) and never knows the upstream proxy password or upstream endpoint. It is attached to one network (`cc_internal`) with `internal: true`, so even if someone unsets proxy variables, packets cannot be routed off the host.
-- **Gateway container (`cc-netgw`)**: holds the upstream credentials (read from a Docker secret file `/run/secrets/nm_auth`), adds `Proxy-Authorization: Basic ...` when talking to the upstream proxy, and enforces egress restrictions with `iptables`. Its entrypoint starts as root only to program `iptables` (capabilities: `NET_ADMIN`, `SETUID`, `SETGID`), then the Python proxy process drops permanently to `uid=10001` before binding port `18080`.
-- **Host external watchdog**: Windows Scheduled Task running outside the container boundary. A process inside `cc-claude` cannot stop a `SYSTEM` Scheduled Task or clear a host-side `QUARANTINE.lock`.
+The tunnel is just a private transport pipe. Anthropic never sees the tunnel exit IP; it sees your fixed static IP every time. Both `Start-Sandbox.ps1` and the watchdog verify that the observed exit IP matches `EXPECTED_EXIT_IP` character-for-character.
 
 ---
 
-## 2. Why an optional encrypted underlay helps (and what it does NOT do)
+## 3. Quick start for beginners: three double-click scripts
 
-Many static ISP proxy providers expose HTTP / SOCKS5 on a **plaintext** TCP port (no TLS wrapper around the proxy hop itself).
+In the repository root you'll find three plain Windows batch files. You never have to touch a command line if you don't want to:
 
-- Small requests (like an HTTP `401` from an API health probe) may pass over a direct cross-border connection, creating a false impression that the link is healthy.
-- Larger or sustained response bodies on a plaintext cross-border proxy port can be reset mid-stream by network interference.
+| Double-click this | When to use it | What it does for you |
+| --- | --- | --- |
+| **`OneClick-Setup.cmd`** | **Once, for initial installation** | Walks you through prompts for proxy IP, port, adapter and credentials → downloads the official Claude binary and verifies SHA-256 + byte size → builds both images and checks zero password leakage → installs the SYSTEM watchdog (one UAC prompt) → runs the first full network acceptance test |
+| **`Start-Claude.cmd`** | **Every time you want to use Claude** | Starts Docker Desktop if it isn't running and waits for it → checks tunnel adapter → runs the full hard-gate acceptance tests (**never opens Claude if any check fails**) → opens a new console window directly into Claude Code |
+| **`Stop-Claude.cmd`** | **When you're done for the day** | Stops both containers cleanly. Your `workspace/` files and Claude config volume stay intact |
 
-Putting a host-level encrypted TUN tunnel underneath solves the transport problem:
+### 3.1 What you need before running setup
 
-- Traffic from the gateway container to `UPSTREAM_PROXY_IP:PORT` is routed by Windows into the TUN adapter (`UNDERLAY_ADAPTER_NAME`), where it is encrypted inside the tunnel client's transport.
-- `gateway_proxy.py` still connects to `UPSTREAM_PROXY_IP:PORT` and authenticates to the upstream proxy itself.
-- Target websites see the **upstream proxy exit IP**, not the tunnel client's exit node IP. (Verify with `api.ipify.org`—the scripts assert exact string equality with `EXPECTED_EXIT_IP`.)
-
-If your upstream proxy is already reached cleanly without an underlay, you can adapt the checks in `.env` (set `UNDERLAY_ADAPTER_NAME` to the egress interface name used to reach the proxy, e.g. `Ethernet` or `Wi-Fi`), though running on an unencrypted cross-border proxy port is generally less reliable. **Do not use this in a way that violates local network regulations.**
-
----
-
-## 3. Repository layout
-
-```text
-.
-├── .env.example                 # Non-secret template of local configuration (copy to .env)
-├── .gitattributes               # Enforces LF on *.sh / *.py so Windows clones run cleanly
-├── .gitignore                   # Excludes .env, real credentials, binaries, locks, logs, workspace
-├── compose.yaml                 # Two-container topology, internal network, resource/cap limits, US env
-├── build/
-│   ├── Dockerfile.claude        # Business image: Debian slim + en_US.UTF-8 + America/Chicago + binary
-│   ├── Dockerfile.gateway       # Gateway image: Python 3 + iptables + curl + CA certs
-│   ├── gateway_entry.sh         # Configures iptables from env, then execs gateway proxy
-│   ├── gateway_proxy.py         # Non-root HTTP CONNECT/plain-HTTP relay to upstream with Basic auth
-│   └── settings.json            # Seed Claude settings (disables auto-updater for reproducibility)
-├── scripts/
-│   ├── Common.ps1               # Reads .env as UTF-8 (works with non-ASCII adapter names)
-│   ├── Fetch-ClaudeBinary.ps1   # Downloads official linux-x64 binary + manifest, verifies SHA-256/size
-│   ├── Build-Sandbox.ps1        # Builds images via BuildKit secret mount, verifies zero password leak
-│   ├── Start-Sandbox.ps1        # Hard-gates underlay, starts gateway, verifies IP, starts & tests business
-│   ├── Stop-Sandbox.ps1         # Cleanly stops both containers (preserves volumes & workspace)
-│   ├── Enter-Claude.ps1         # Runs interactive claude session inside running container
-│   ├── Watchdog.ps1             # External loop: TUN check, exit-IP check, API check, quarantine lock
-│   ├── Install-Watchdog.ps1     # Registers/updates the SYSTEM Scheduled Task using powershell.exe
-│   └── Recover-Sandbox.ps1      # Verifies link + gateway exit IP, clears lock, runs full acceptance
-└── secrets/
-    └── nm_auth.example.txt      # Template showing single-line user:password format
-```
-
-**Files never committed to Git** (enforced by `.gitignore`): `.env`, `secrets/nm_auth.txt`, `build/claude-linux-x64`, `build/proxy.env`, `QUARANTINE.lock`, `logs/`, `workspace/`.
-
----
-
-## 4. Prerequisites
-
-1. **Windows 10/11 64-bit** with hardware virtualization enabled in BIOS (`Intel Virtualization Technology` / VT-x = `Enabled`, not just VT-d). Verify hypervisor presence with `systeminfo` or `Get-Service hvhost,vmcompute`.
-2. **Modern WSL 2** (Store/web release supporting `wsl --version`). On older Windows inbox WSL, update directly via:
+1. **Windows 10 / 11 64-bit** with hardware virtualization enabled in BIOS (`Intel Virtualization Technology` / VT-x = `Enabled`, or AMD SVM — not VT-d). Save with F10 and do a normal warm reboot. On some older ASUS boards (CMOS reset quirk), avoid cutting AC power right after changing BIOS settings.
+2. **Modern WSL 2** (supports `wsl --version`). In an **Administrator PowerShell** window:
    ```powershell
    wsl --update --web-download
    wsl --set-default-version 2
    ```
-3. **Docker Desktop** with WSL2 backend installed and running. You can place Docker itself and its WSL data disk on a non-system drive (for example `D:\Docker\Docker` and `D:\Docker\wsl`) via Docker Desktop installer flags or settings. Set resources suitable for your machine (tested with 4 CPU / 6 GB RAM / 4 GB swap).
-4. An **upstream HTTP proxy endpoint** supporting `CONNECT` and **Basic username:password authentication**, ideally a static dedicated IP (so exit IP and timezone stay consistent). Default port in `.env.example` is `48112`, configurable.
-5. Optional but recommended if direct cross-border link to the proxy is unstable: a **TUN-mode tunnel client** running on Windows that routes traffic to `UPSTREAM_PROXY_IP` through its TUN network adapter. Find its adapter name via `Get-NetAdapter`.
+   Reboot once afterward if you upgraded the inbox WSL version.
+3. **Docker Desktop** with the WSL2 backend installed. Start it once manually and wait until the whale icon is steady before running setup (after that, our scripts will start it automatically). You can install it on another drive, e.g.:
+   ```powershell
+   # Example: app in D:\Docker\Docker, WSL data disk in D:\Docker\wsl
+   # "Docker Desktop Installer.exe" install --quiet --installation-dir="D:\Docker\Docker" --wsl-default-data-root="D:\Docker\wsl" --backend=wsl-2
+   ```
+   Give Docker roughly 4 CPUs and 6 GB RAM.
+4. A **dedicated static HTTP proxy** that supports `CONNECT` and `username:password` (Basic) auth. Have its **IP, port, username, and password** ready.
+5. A **TUN-mode capable tunnel client** on Windows connected to a **US node** with **TUN mode ON** (if your direct link to the proxy port needs cross-border encryption; see section 1 and FAQ).
 
-> PowerShell notes: all `.ps1` scripts in this repository are **pure ASCII**, so Windows PowerShell 5.1 (`powershell.exe`) parses them without BOM/encoding issues. Non-ASCII values such as localized adapter names are kept only inside `.env` and read explicitly as UTF-8 by `Common.ps1`. Never paste non-ASCII characters directly into `.ps1` files.
+Download or clone this repository into a **short, plain ASCII path** (for example `D:\claude-sandbox`):
+
+```powershell
+git clone https://github.com/wwwycj/claude-code-fixed-ip-sandbox.git D:\claude-sandbox
+```
+
+### 3.2 First-time setup with `OneClick-Setup.cmd`
+
+Double-click `OneClick-Setup.cmd`. Accept the single **UAC prompt** ("Yes") if it appears when registering the SYSTEM watchdog.
+
+It prints your current network adapters (`Name`, `Status`, `InterfaceDescription`) and asks these questions:
+
+| Prompt on screen | What it wants | Example answer |
+| --- | --- | --- |
+| `1. Upstream static proxy IPv4 address` | The dedicated proxy IP you bought | Your real proxy IPv4 (docs use `203.0.113.10` as a reserved example only) |
+| `2. Upstream proxy port [default 48112]` | Proxy port | Your provider's port, or press Enter for `48112` |
+| `3. Expected exit IP seen by websites [default ...]` | The exact exit IP sites should see | Press Enter to use the same IP (normal for dedicated static IPs) |
+| `4. Underlay TUN adapter Name...` | Exact `Name` of your tunnel adapter from the printed table | Copy the `Name` column verbatim (non-ASCII adapter names work — saved to `.env` and read as UTF-8) |
+| `5. docker.exe path [default ...]` | Full path to `docker.exe` | Usually guessed correctly — press Enter |
+| `Proxy username` / `Proxy password (hidden while typing)` | Upstream proxy credentials | Password typing shows **no characters at all** — that is normal, type or paste and press Enter |
+
+After that it runs unattended:
+- Writes `.env` and `secrets\nm_auth.txt` locally and locks the credential file's NTFS permissions to **current user + SYSTEM** only. Both files are in `.gitignore` (along with `.env.bak*` backups).
+- Starts Docker Desktop if needed.
+- Downloads the official Linux binary from `https://downloads.claude.ai/claude-code-releases` and verifies its **SHA-256 and exact byte size** (computed with pure .NET `SHA256`, avoiding PowerShell 5.1 vs 7 module-path issues).
+- Builds `cc-netgw:1.0` and `cc-claude:1.0` using BuildKit secret mounts, deletes temporary secret files in `finally`, and scans `docker history` and image env vars to confirm no password leaked.
+- Installs/starts the SYSTEM watchdog and runs `Start-Sandbox.ps1` for full anonymous acceptance.
+
+If `.env` and `secrets/nm_auth.txt` already exist, setup validates them and **skips the prompts without overwriting them**. Pass `-Reconfigure` to the underlying `.ps1` if you want to overwrite `.env` (it backs up the old one to `.env.bak_<timestamp>` first).
+
+### 3.3 Daily use with `Start-Claude.cmd`
+
+1. Connect your tunnel client (US node, TUN mode ON). You don't need to open Docker Desktop manually — the script does that for you.
+2. Double-click `Start-Claude.cmd`.
+
+What happens next:
+- Waits for Docker (`[INFO] Docker daemon not ready. Launching Docker Desktop...` if it had to start it).
+- Checks the tunnel adapter and runs `Start-Sandbox.ps1` (or `Recover-Sandbox.ps1` automatically if `QUARANTINE.lock` exists — recovery still verifies the link before clearing the lock).
+- **On success:** prints `ANONYMOUS SANDBOX ACCEPTANCE PASSED`, opens a **new PowerShell window** with an interactive Claude Code session, and closes its own launcher window after 3 seconds.
+- **On failure:** prints `BLOCKED - Claude was NOT started` with the reason and 3 things to check, then waits for a key press and exits with code `1`. **Claude is never launched on an unverified link.** Treat a block as the safety net doing its job, fix the network item it complains about, and double-click again.
+
+Tip: right-click `Start-Claude.cmd` → Send to → Desktop (create shortcut) for a desktop icon.
+
+If you only want the containers started without opening an interactive Claude window (useful for scripts or for passing an API key manually in section 4), run in PowerShell:
+
+```powershell
+.\Start-Claude.cmd -SkipEnter
+```
+
+### 3.4 Console messages cheat sheet
+
+All scripts are written in **pure ASCII** so Windows' built-in PowerShell 5.1 never mis-parses file encodings. Here's what the common English lines mean:
+
+| Console message | Plain meaning / what to do |
+| --- | --- |
+| `ANONYMOUS SANDBOX ACCEPTANCE PASSED` | All checks passed: fixed exit IP confirmed, direct egress blocked, API reachable. Safe to use. |
+| `Setup script finished with exit code 0` | First-time setup completed successfully. |
+| `Docker daemon did not become ready within 150 seconds` | Docker Desktop took too long to boot or WSL is unhealthy. Open Docker Desktop manually, check WSL (`wsl --update --web-download`), then retry. |
+| `Underlay tunnel adapter '...' is not Up` | Tunnel is disconnected or the name in `.env` doesn't match `Get-NetAdapter`. Connect your tunnel with TUN on, or fix `UNDERLAY_ADAPTER_NAME`. |
+| `ABORT: Underlay TUN adapter ... route ... is not via that adapter` | Route to upstream proxy IP goes over physical NIC instead of tunnel. Toggle tunnel disconnect/connect inside the client UI. |
+| `QUARANTINE.lock present` | A previous link failure left a lock. `Start-Claude.cmd` will run recovery checks and only clear the lock if the link proves clean. |
+| `Gateway local proxy did not confirm exact expected exit IP` | Gateway couldn't reach upstream proxy, credentials are wrong, or provider changed your exit IP. Check `secrets\nm_auth.txt` (`user:password`, one line). |
+| `BLOCKED - Claude was NOT started` | Safety gate stopped startup. Read `Reason:`, fix it, and run again. |
+| `curl: (7) Failed to connect to 1.1.1.1` followed by `PASSED` | Expected result of our negative test — direct non-proxy traffic **is supposed to fail**. |
 
 ---
 
-## 5. Step-by-step operation process
+## 4. Logging into Claude (do this only after network tests pass)
 
-Open a normal PowerShell window (run PowerShell **as Administrator** for `Install-Watchdog.ps1` and for setting ACLs on the credential file). All commands below use built-in Windows PowerShell 5.1 (`powershell.exe`); substituting `pwsh` is also fine.
+The sandbox ships with **no credentials** (`identityInjected = false`). You can open `claude` and look at the UI anonymously, but model calls need your own paid account.
 
-### Step 1 — Clone the repository
+**Rule #1: pass all network checks before logging in.** Never let your account make an authenticated call over a direct home IP first and only then turn on protection.
+
+Choose **one** auth method at a time — Anthropic's precedence order is `ANTHROPIC_AUTH_TOKEN` > `ANTHROPIC_API_KEY` > `apiKeyHelper` > subscription OAuth, so leftover variables can route you to the wrong billing channel or account.
+
+### Option A — Console API key (`ANTHROPIC_API_KEY`, pay-as-you-go)
+
+Injects the key into **one process only**, without writing it into any file, container env config, or image layer:
 
 ```powershell
-git clone https://github.com/<your-github-user>/claude-code-fixed-ip-sandbox.git
-cd claude-code-fixed-ip-sandbox
-$Root = (Get-Location).Path
+# Set docker to your full docker.exe path or "docker" if on PATH
+$docker = "C:\Program Files\Docker\Docker\resources\bin\docker.exe"
+$k = Read-Host "Paste ANTHROPIC_API_KEY (input hidden)" -AsSecureString
+$plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($k))
+& $docker exec -it -e ANTHROPIC_API_KEY=$plain -e ANTHROPIC_AUTH_TOKEN= -u 10002:10002 -w /workspace cc-claude /usr/local/bin/claude
+$plain = $null
 ```
 
-If `git` is not installed, download the repository ZIP and extract it to a folder without special characters.
+When the process exits, the key is gone from that session. If you want to save this snippet as a launcher `.ps1`, keep it **outside** the repository folder.
 
-### Step 2 — Configure local parameters in `.env`
+### Option B — Subscription OAuth (`claude auth login` / `/login`)
 
-Copy `.env.example` to `.env` and edit `.env` with your actual values:
+Run `claude` inside the sandbox (via `Start-Claude.cmd` or `Enter-Claude.ps1`) and run `/login` (or `claude auth login` directly). Credentials are stored on the persistent named volume `cc-claude-config` (`/home/claude/.claude/.credentials.json`, mode `0600`) and survive container recreation.
+
+**Watch out for the browser leak during OAuth — this is where people break their own setup:**
+Claude prints a login URL for you to open on Windows. Your normal Chinese browser will likely:
+- connect **directly from your home broadband IP** (because our scripts keep Windows system proxy `ProxyEnable = 0`), and
+- send `Accept-Language: zh-CN` and report your local China timezone (`UTC+8`).
+
+That contradicts the US fixed-IP story inside the container. Use a **dedicated, clean browser profile** just for Claude OAuth:
+
+1. **Language**: `en-US` for UI and `Accept-Language`.
+2. **Timezone**: matching your upstream IP's location (default container timezone is `America/Chicago`, US Central).
+3. **WebRTC**: disabled or restricted so it can't leak your host/public IP outside the proxy.
+4. **Proxy**: forced through **the same upstream fixed IP** (e.g., a proxy extension pointing to `http://<UPSTREAM_PROXY_IP>:<UPSTREAM_PROXY_PORT>` and entering credentials in the prompt — avoid putting passwords on browser command-line arguments where local process listings can read them).
+
+Before opening the OAuth URL in that profile, visit `https://api.ipify.org` in it and confirm it shows **exactly** `EXPECTED_EXIT_IP`. Complete the OAuth approval there, paste the code back into `claude`, and check `claude auth status` inside the container.
+
+Compliance note: per Anthropic's official terms, subscription OAuth tokens are meant for official Claude Code / Claude.ai usage. Verify current plan details and pricing on Anthropic's official pages.
+
+---
+
+## 5. Running other AI CLIs: Codex, Gemini CLI, Aider, etc.
+
+Although the image name and scripts mention Claude, **the enclosure itself does not care which model provider you use**. The isolation lives at the Docker network and gateway level: no default gateway in the business network, gateway `iptables` locked to a single upstream IP:port, and a Windows watchdog monitoring the link. Any tool that respects standard HTTP proxy settings can live inside it.
+
+Four ground rules before running another tool:
+
+1. **Use the HTTP proxy variables, not SOCKS5.** Inside `cc-claude`, `HTTP_PROXY` and `HTTPS_PROXY` already point to `http://172.31.240.2:18080`. Most AI CLIs (Node, Python, Rust) honor these. **Do not add `ALL_PROXY=socks5://...`** — the gateway serves HTTP proxying, not a SOCKS5 server.
+2. **Pass network checks before entering API keys.** Never paste OpenAI, Gemini, or other API keys into a container whose link has not passed the startup acceptance tests.
+3. **Customizing `HEALTH_CHECK_URL` is optional.** By default the startup script and watchdog probe `https://api.anthropic.com/v1/models` and treat `200`, `401`, or `429` as healthy (an unauthenticated `401` simply proves your fixed-IP route reaches the server). If you never use Claude and only run Codex or Gemini, the default probe works fine as a link-health canary. To probe your own provider instead, add `HEALTH_CHECK_URL=<url>` to `.env` — just pick a URL that returns `200`, `401`, or `429` without credentials, since those are the accepted codes in the scripts.
+4. **Run inside `cc-claude` to stay covered by the watchdog.** When quarantining, the watchdog stops the container named `cc-claude`. Option 1 below keeps that automatic process-stop protection; Option 2 relies on network-level isolation only.
+
+### Option 1 (recommended): run the other CLI inside the existing `cc-claude` container
+
+The image comes with `bash`, `git`, `curl`, and `python3`. It does **not** include Node.js/npm by default, and its root filesystem is **read-only** — you cannot `apt install` into system directories at runtime (only `/workspace`, the Claude config volume, and `/tmp` are writable).
+
+- **Single-file Linux binaries (easiest):** download the **Linux x86_64** build of your tool on Windows (not a `.exe`) and drop it into `workspace/` (verified executable). With the sandbox running via `Start-Claude.cmd`, run:
 
 ```powershell
+$docker = "docker"  # full docker.exe path if not on PATH
+& $docker exec -it -u 10002:10002 -w /workspace cc-claude ./my-ai-cli
+```
+
+  It inherits the US locale, timezone, and proxy variables, and stops together with `cc-claude` if the watchdog pulls the plug.
+
+- **Tools needing Node.js / npm:** download the official **Linux x64** Node.js tarball on Windows, extract it, and place its `bin/`, `lib/`, `include/`, `share/` contents into `workspace/node/`. Then inside `cc-claude` point `PATH` and npm's global prefix to writable workspace paths (no system write needed):
+
+```powershell
+$docker = "docker"
+& $docker exec -it -u 10002:10002 -w /workspace cc-claude /workspace/node/bin/node --version
+# Inside the interactive container shell:
+# export PATH=/workspace/node/bin:/workspace/.npm-global/bin:$PATH
+# npm config set prefix /workspace/.npm-global
+# npm install -g <your-ai-package>
+```
+
+### Option 2: run a separate sibling container attached to the same internal network
+
+We verified that the business internal network's full Docker name is `claude-sandbox_cc_internal` (it exists as soon as the sandbox has been brought up once, e.g. via `Start-Claude.cmd -SkipEnter`):
+
+```powershell
+$docker = "docker"
+& $docker run -it --rm --name other-ai-box --network claude-sandbox_cc_internal `
+  -e HTTP_PROXY=http://172.31.240.2:18080 -e HTTPS_PROXY=http://172.31.240.2:18080 `
+  -e http_proxy=http://172.31.240.2:18080 -e https_proxy=http://172.31.240.2:18080 `
+  -e NO_PROXY="" -e no_proxy="" `
+  -e LANG=en_US.UTF-8 -e LC_ALL=en_US.UTF-8 -e TZ=America/Chicago `
+  --read-only --tmpfs /tmp:rw,size=256m --cap-drop ALL `
+  <your-image> bash
+```
+
+Three honest caveats with Option 2:
+
+- Because `claude-sandbox_cc_internal` is an `internal: true` network (no default gateway) and traffic goes through the gateway proxy whose own firewall only allows the upstream IP:port, **direct internet egress stays blocked** as long as you keep the proxy env intact and do not alter container networking.
+- **The Windows watchdog only manages `cc-claude` by name.** On quarantine it stops `cc-claude` and writes `QUARANTINE.lock`, but it will **not automatically `docker stop` `other-ai-box`**. Network-level blocking still applies, yet you lose the automatic process-stop layer. Use Option 1 if you want that too.
+- `--rm` deletes the container and its internal filesystem on exit. Mount a folder under `workspace/` with `-v` if you need persistent files, and avoid leaving credentials inside ephemeral containers.
+
+---
+
+## 6. Quarantine, recovery, reboots, and self-tests
+
+### 6.1 `QUARANTINE.lock` exists — don't panic, don't blindly delete it
+
+1. Open the newest `logs\watchdog-YYYYMMDD.log` and read the last few lines to see the reason:
+   - `Underlay lost` → tunnel adapter down or route bypassed tunnel.
+   - `Exit IP mismatch` → exit IP changed (note: non-IP/timeout responses only quarantine after 3 retries).
+   - `Upstream/proxy unreachable` → two consecutive health-URL checks failed.
+2. Fix the link: in your tunnel client UI, click **Disconnect**, wait a few seconds, click **Connect** (US node, TUN on).
+3. **Double-click `Start-Claude.cmd` again** (or run `Recover-Sandbox.ps1`). It will:
+   - verify tunnel adapter is `Up` and route to `UPSTREAM_PROXY_IP` goes through it;
+   - bring up the gateway and confirm its proxy exit IP equals `EXPECTED_EXIT_IP`;
+   - only then delete `QUARANTINE.lock` and run full `Start-Sandbox.ps1` acceptance.
+   If the link is still dirty, it refuses to delete the lock.
+
+### 6.2 After a Windows reboot
+
+- Containers have `restart: "no"` — they stay stopped after reboot.
+- The watchdog Scheduled Task starts at boot (`AtStartup`). It idles quietly if no lock and no running `cc-claude`; if a lock exists, it keeps `cc-claude` stopped.
+- After reboot: connect your tunnel client → **double-click `Start-Claude.cmd`** (it launches Docker Desktop if needed and runs full acceptance).
+
+### 6.3 Optional self-tests (best done before injecting any account credentials)
+
+1. **Lock enforcement**: create an empty `QUARANTINE.lock` in the repo root and run `docker start cc-claude`. Watchdog stops it within ~5 seconds. Recover by double-clicking `Start-Claude.cmd`.
+2. **Tunnel drop**: click Disconnect in your tunnel client. Within roughly 10–20 seconds `cc-claude` is stopped and locked. Reconnect and run `Start-Claude.cmd`.
+3. **Gateway restart transient** (never do this while an authenticated session is doing important work): run `docker restart cc-netgw`. If probes keep failing past the watchdog retry window during the restart, it quarantines `cc-claude`. Do not casually restart the gateway mid-task.
+
+---
+
+## 7. Manual step-by-step (if you prefer running commands yourself)
+
+The `.cmd` wrappers simply call the `.ps1` scripts below — the hard gates are identical. Run these from an interactive PowerShell window in the repository root (`powershell` = built-in Windows PowerShell 5.1 at `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`).
+
+### Step 1 — Configure `.env`
+
+```powershell
+$Root = (Get-Location).Path
 Copy-Item .env.example .env
 notepad .env
 ```
 
-Example contents (documentation placeholder IP `203.0.113.10` — replace with your real upstream proxy IP):
+Example (replace `203.0.113.10`, which is a reserved RFC 5737 documentation IP, with your real values):
 
 ```ini
 UPSTREAM_PROXY_IP=203.0.113.10
 UPSTREAM_PROXY_PORT=48112
 EXPECTED_EXIT_IP=203.0.113.10
-UNDERLAY_ADAPTER_NAME=YourTunnelAdapter
-DOCKER_EXE=D:/Docker/Docker/resources/bin/docker.exe
+UNDERLAY_ADAPTER_NAME=YourTunnelName
+DOCKER_EXE=C:/Program Files/Docker/Docker/resources/bin/docker.exe
 ```
 
-Field meanings:
+- `UPSTREAM_PROXY_IP`: fixed upstream proxy IPv4 (used by gateway iptables and the Python proxy relay).
+- `UPSTREAM_PROXY_PORT`: upstream port (default `48112`).
+- `EXPECTED_EXIT_IP`: exit IP websites should see; normally equals `UPSTREAM_PROXY_IP`, unless your provider explicitly uses separate ingress/egress IPs.
+- `UNDERLAY_ADAPTER_NAME`: exact Windows adapter `Name` from `Get-NetAdapter` (non-ASCII names work in `.env` because `Common.ps1` reads UTF-8 explicitly). For a direct physical link without tunnel, use your NIC name (`以太网` or `Ethernet` — route ownership is checked, link encryption is not).
+- `HEALTH_CHECK_URL` (optional, defaults to `https://api.anthropic.com/v1/models`): endpoint used by startup checks and watchdog to verify the proxy link (expects `200`/`401`/`429`). Non-Claude users can leave the default as a link canary.
+- `DOCKER_EXE`: full path to `docker.exe`, or `docker` if on PATH.
 
-- `UPSTREAM_PROXY_IP`: fixed upstream HTTP proxy IPv4 address. Injected into the gateway container environment; `gateway_entry.sh` builds its `iptables` allow rule from this value and `gateway_proxy.py` connects only to it.
-- `UPSTREAM_PROXY_PORT`: upstream proxy port (default `48112`).
-- `EXPECTED_EXIT_IP`: exact exit IP string the watchdog and startup checks expect from `https://api.ipify.org`. For a static ISP proxy this equals `UPSTREAM_PROXY_IP`; set explicitly if your provider maps one entry IP to another exit IP.
-- `UNDERLAY_ADAPTER_NAME`: Windows network adapter name that must be `Up` and hold the route to `UPSTREAM_PROXY_IP` (e.g., a TUN adapter name from `Get-NetAdapter`). If not using an underlay and you want to rely on a normal uplink adapter, put that interface's exact name (e.g. `Ethernet`). Note: this checks interface routing, not content filtering, for non-tunnel uplinks.
-- `DOCKER_EXE`: path to `docker.exe` if it is not on your `PATH` (Docker Desktop installed to a custom drive is usually at `<InstallDir>\resources\bin\docker.exe`).
-
-### Step 3 — Store upstream credentials outside Git
-
-Create `secrets/nm_auth.txt` containing **one single line** `username:password` (no quotes, no trailing spaces), then lock down its NTFS permissions to your user and SYSTEM:
+### Step 2 — Store proxy credentials with restricted NTFS ACLs
 
 ```powershell
-# Replace with your actual upstream proxy username and password
-[System.IO.File]::WriteAllText("$Root\secrets\nm_auth.txt", "YOUR_USERNAME:YOUR_PASSWORD", (New-Object System.Text.UTF8Encoding($false)))
-
+[System.IO.File]::WriteAllText("$Root\secrets\nm_auth.txt", "your_username:your_password", (New-Object System.Text.UTF8Encoding($false)))
 icacls "$Root\secrets\nm_auth.txt" /inheritance:r
 icacls "$Root\secrets\nm_auth.txt" /grant:r "$env:USERNAME:F" "SYSTEM:F"
 ```
 
-- The credential file is mounted **only** into `cc-netgw` via Docker secrets (`/run/secrets/nm_auth`). It is never placed in image layers, never in container environment variables, and never mounted into `cc-claude`.
-- If you accidentally share the machine or commit folder, run `git status --ignored` and confirm `.env` and `secrets/nm_auth.txt` appear under ignored files, not staged files.
+Verify with `git status --ignored` that `.env` and `secrets/nm_auth.txt` appear under ignored files.
 
-### Step 4 — Bring up the underlay link and keep Windows system proxy off
+### Step 3 — Connect the tunnel and verify routing
 
-1. Start and connect your tunnel client to its US node, with TUN mode enabled and a US direct/global routing mode that covers `UPSTREAM_PROXY_IP`.
-2. Keep the Windows user HTTP system proxy (`ProxyEnable`) set to `0` so host applications don't bypass or divert through another local HTTP proxy. All scripts below set `ProxyEnable=0` automatically (note: some tunnel clients turn system proxy back on when connecting—re-check after reconnecting).
-3. Verify adapter status and routing from PowerShell:
+1. Connect tunnel client to a US node with **TUN mode ON**.
+2. Keep Windows user HTTP system proxy **OFF** (`ProxyEnable = 0`). Our startup scripts set this automatically every run because some tunnel clients flip it on.
 
 ```powershell
-# Load values from .env for manual verification
 Get-Content .env | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($matches[1])" -Value $matches[2] } }
-
 Get-NetAdapter -Name $env:UNDERLAY_ADAPTER_NAME
 Find-NetRoute -RemoteIPAddress $env:UPSTREAM_PROXY_IP | Where-Object { $_.PSObject.Properties['NextHop'] } | Select-Object -First 1 InterfaceAlias, NextHop
 ```
 
-The route's `InterfaceAlias` must equal `UNDERLAY_ADAPTER_NAME`.
+Require `Status = Up` and `InterfaceAlias` equal to `UNDERLAY_ADAPTER_NAME`.
 
-> **Known TUN client quirk (observed in testing):** disabling and re-enabling a tunnel adapter via `Disable-NetAdapter` / `Enable-NetAdapter` may leave the GUI showing "connected" while its default route to `198.18.0.x` is never restored. If routing fails, disconnect and reconnect inside the tunnel client's own UI (power button toggle) instead of toggling the NIC, and verify with `Find-NetRoute`.
+> **Known TUN gotcha:** if you restart a tunnel adapter using `Disable-NetAdapter` / `Enable-NetAdapter`, some clients keep showing "Connected" in their GUI while losing the underlying default route (e.g., `198.18.0.x`). Don't keep toggling the NIC — use **Disconnect / Connect inside the tunnel client's own UI** to restore routes.
 
-### Step 5 — Download the official Claude Code binary and verify SHA-256
+### Step 4 — Download the official Claude Code binary and verify SHA-256
 
-Do not bake a third-party or unverified binary into the image. `Fetch-ClaudeBinary.ps1` reads the official release index (`https://downloads.claude.ai/claude-code-releases`), fetches `manifest.json`, downloads the official `linux-x64/claude` native binary, and verifies exact SHA-256 and byte size before moving it into `build/`.
-
-```powershell
-# Direct download (if host can reach downloads.claude.ai directly or via underlay):
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Fetch-ClaudeBinary.ps1"
-
-# If you must download through your upstream HTTP proxy:
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& '$Root\scripts\Fetch-ClaudeBinary.ps1' -ProxyUrl 'http://$($env:UPSTREAM_PROXY_IP):$($env:UPSTREAM_PROXY_PORT)' -ProxyCredential (Get-Credential)"
-```
-
-This writes `build/claude-linux-x64` (~326 MB), `build/VERSION`, and `build/manifest.json` — all excluded from Git. To re-verify an already-downloaded file without re-downloading:
+We don't pull third-party prepackaged Claude images. We fetch the native `linux-x64` binary directly from `https://downloads.claude.ai/claude-code-releases` and verify SHA-256 and exact size against the official `manifest.json` (using pure .NET hashing):
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Fetch-ClaudeBinary.ps1" -VerifyOnly
+# Method A: host can reach downloads.claude.ai (via underlay TUN)
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Fetch-ClaudeBinary.ps1"
+
+# Method B: download through your upstream HTTP proxy (credential prompt, no password on command line)
+$cred = Get-Credential
+$ip = ((Get-Content .env | Where-Object { $_ -like 'UPSTREAM_PROXY_IP=*' }) -replace 'UPSTREAM_PROXY_IP=','')
+$port = ((Get-Content .env | Where-Object { $_ -like 'UPSTREAM_PROXY_PORT=*' }) -replace 'UPSTREAM_PROXY_PORT=','')
+& ".\scripts\Fetch-ClaudeBinary.ps1" -ProxyUrl "http://$ip`:$port" -ProxyCredential $cred
 ```
 
-### Step 6 — Build both Docker images
+Creates `build\claude-linux-x64` (~326 MB, git-ignored), `VERSION`, and `manifest.json`. Run with `-VerifyOnly` to re-check an existing binary without downloading.
+
+### Step 5 — Build the two Docker images
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Build-Sandbox.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Build-Sandbox.ps1"
 ```
 
-What `Build-Sandbox.ps1` does:
+The script:
+- Normalizes `gateway_entry.sh` to LF line endings.
+- Writes a temporary `build\proxy.env` mounted only via BuildKit `--secret id=proxy_env` for `apt-get`, deletes it in `finally`, and scans `docker history --no-trunc` and image `Config.Env` to prove the password is absent.
+- Runs `claude --version` and `id` in an `--network none` container to confirm `uid=10002(claude)` works, saving `logs\build-verification.json`.
 
-1. Normalizes `gateway_entry.sh` to LF line endings so CRLF cannot break its shebang on Linux.
-2. Generates a temporary `build/proxy.env` (UTF-8, LF) with `http_proxy`/`https_proxy` pointing to your upstream proxy with Basic credentials, and mounts it via BuildKit `--secret id=proxy_env` during `apt-get` only.
-3. Deletes `build/proxy.env` in a `finally` block.
-4. Inspects `docker history --no-trunc` and `Config.Env` of both images to prove the proxy password is absent.
-5. Runs `claude --version` and `id` in throwaway `--network none` containers and saves `logs/build-verification.json` (expected: version string like `2.1.xxx (Claude Code)` and `uid=10002(claude)`).
+> If `apt-get` times out during build, keep the tunnel connected and re-run `Build-Sandbox.ps1`. Layers already built are cached, and the Dockerfile sets 5 retries and conservative network limits.
 
-If `docker build` times out during `apt-get`: the Dockerfiles already set `Acquire::Retries=5`, `Pipeline-Depth=0`, `Dl-Limit=1500` and `Timeout=20` to avoid connection bursts against the upstream proxy. Simply re-run the script.
-
-### Step 7 — Install the external watchdog Scheduled Task
-
-Run this once in an **Administrator** PowerShell window:
+### Step 6 — Install the external watchdog (Administrator PowerShell, once)
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Install-Watchdog.ps1"
 ```
 
-This registers `ClaudeSandboxWatchdog` running as `SYSTEM` at Windows startup via `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe` (built-in, independent of any third-party runtime). The task's working root is passed implicitly by script path (`scripts/Watchdog.ps1` resolves its parent folder).
+Registers `ClaudeSandboxWatchdog` as `SYSTEM` (`AtStartup`) using built-in `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe` so it doesn't depend on third-party runtimes.
 
-### Step 8 — Start the sandbox and run full anonymous acceptance
+### Step 7 — Start the sandbox and run full anonymous acceptance
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Start-Sandbox.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Start-Sandbox.ps1"
 ```
 
-Startup refuses to proceed unless:
+Checks:
+1. Refuses if `QUARANTINE.lock` exists, or if tunnel adapter isn't `Up` / route to upstream IP bypasses it.
+2. Starts only `cc-netgw`, polls `api.ipify.org` through the gateway proxy (up to 15 × 2s) and requires exact `EXPECTED_EXIT_IP`. Otherwise stops gateway and throws without touching `cc-claude`.
+3. Starts `cc-claude` and verifies: direct egress without proxy **fails** (`1.1.1.1`); proxy exit IP matches; the configured `HEALTH_CHECK_URL` (default `https://api.anthropic.com/v1/models`) returns `200`/`401`/`429` (`401` simply means network reached the endpoint before auth); not privileged, non-host network, exactly 1 network (`cc_internal`), read-only rootfs, no `docker.sock` mount, no upstream port or `Proxy-Authorization` in business env; `LANG`/`LC_ALL` = `en_US.UTF-8` and `/etc/timezone` = `America/Chicago`.
 
-- `QUARANTINE.lock` does not exist.
-- The underlay adapter is `Up` and the best route to `UPSTREAM_PROXY_IP` uses that adapter.
-- Gateway local proxy returns an exit IP **exactly** equal to `EXPECTED_EXIT_IP` (polled up to 15 × 2s). If not, the gateway is stopped and the business container is never started.
+Results are written to `logs\acceptance-latest.json`. Any failure stops `cc-claude` and writes `QUARANTINE.lock`.
 
-Once `cc-claude` starts, acceptance verifies and records to `logs/acceptance-latest.json`:
-
-- Direct egress without proxy fails (`curl http://1.1.1.1` fails — expected and required).
-- Proxied exit IP from inside `cc-claude` equals `EXPECTED_EXIT_IP`.
-- `https://api.anthropic.com/v1/models` returns HTTP `200`, `401`, or `429` (`401` is normal with no API key).
-- Not privileged, non-host network, attached to exactly 1 network (`cc_internal`), read-only rootfs, no `docker.sock` mount, no upstream port or `Proxy-Authorization` leaked into business environment variables.
-- `LANG=en_US.UTF-8`, `LC_ALL=en_US.UTF-8`, `/etc/timezone=America/Chicago`.
-
-If any check fails, `Start-Sandbox.ps1` stops `cc-claude` and writes `QUARANTINE.lock`.
-
-### Step 9 — Enter the sandbox and run Claude Code (anonymous first)
+### Step 8 — Enter Claude Code and daily stop/start
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Enter-Claude.ps1"
-```
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Enter-Claude.ps1"
 
-Run from a real interactive terminal (this uses `docker exec -it`). Inside `/workspace`, any files you create are stored in `<RepoRoot>\workspace\` on Windows. Claude's own config directory (`/home/claude/.claude`) is a named Docker volume (`cc-claude-config`) that survives container recreation. Auto-updates are disabled (`DISABLE_AUTOUPDATER=1`) so your verified binary hash stays fixed.
-
-At this point you can test anonymous CLI behavior (`claude --version`, `/help`, network behavior). **Claude API calls will not run until you choose and inject an authentication method** (see Section 8).
-
-### Daily stop / start
-
-```powershell
 # Stop both containers (keeps workspace and config volume):
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Stop-Sandbox.ps1"
-
-# Start again after confirming tunnel client is connected:
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Start-Sandbox.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Stop-Sandbox.ps1"
 ```
+
+Run `Enter-Claude.ps1` from a real terminal (`docker exec -it`). Inside:
+- Working directory `/workspace` maps to `<RepoRoot>\workspace\` on Windows. Put your project code there.
+- `/home/claude/.claude` lives on named volume `cc-claude-config` and survives container recreation.
+- Auto-updates are disabled (`DISABLE_AUTOUPDATER=1`) so your hash-verified binary stays fixed. To upgrade, re-run `Fetch-ClaudeBinary.ps1` and `Build-Sandbox.ps1` manually.
 
 ---
 
-## 6. Manual verification commands (trust, but verify)
+## 8. Manual verification commands (trust, but check)
 
 ```powershell
-$docker = "D:\Docker\Docker\resources\bin\docker.exe"  # adjust if docker.exe is on PATH -> use "docker"
+# Set to your docker.exe path, or "docker" if on PATH
+$docker = "C:\Program Files\Docker\Docker\resources\bin\docker.exe"
 
-# 1. Exit IP from business container (expect your exact upstream IP):
+# 1. Business exit IP (must equal your fixed dedicated IP):
 & $docker exec cc-claude curl -sS https://api.ipify.org
 
-# 2. Routing table inside business container (expect NO default gateway 0.0.0.0):
+# 2. Business routing table (no default gateway 00000000):
 & $docker exec cc-claude cat /proc/net/route
 
-# 3. Direct egress without proxy MUST fail:
+# 3. Direct egress without proxy must fail:
 & $docker exec cc-claude sh -c 'env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy curl -v --max-time 5 http://1.1.1.1'
 
-# 4. Gateway outbound firewall rules (only upstream IP:port allowed to non-loopback):
+# 4. Gateway outbound firewall rules (only upstream IP:port allowed off-box):
 & $docker exec cc-netgw iptables -S OUTPUT
 
-# 5. Gateway iptables user (proxy process runs as 10001, not root):
+# 5. Gateway proxy process runs as uid 10001 (not root):
 & $docker top cc-netgw
 
-# 6. US locale, timezone and hostname inside business:
+# 6. US locale, timezone and hostname:
 & $docker exec cc-claude sh -c 'hostname; locale; date; ls -l /etc/localtime'
 
-# 7. Confirm no upstream proxy variables inside business:
+# 7. Business env has no upstream credentials or real upstream port:
 & $docker exec cc-claude env
 ```
 
 ---
 
-## 7. Watchdog, quarantine and recovery behavior
+## 9. FAQ and comparison with off-the-shelf sandboxes
 
-### When the watchdog quarantines the sandbox
+### Quick FAQ
 
-While `cc-claude` is running, the watchdog checks roughly every 10 seconds (exit IP every other tick):
+- **Can I skip the encrypted TUN tunnel and use my physical NIC?** Yes, if your direct cross-border link to the upstream proxy port is stable and doesn't suffer resets. Set `UNDERLAY_ADAPTER_NAME` to your physical adapter name (`以太网` or `Ethernet`). The scripts check route ownership — with a physical NIC they cannot verify transport encryption.
+- **Why does `ProxyEnable` get set to 0?** So host system proxy settings don't reroute host traffic in ways that change route ownership for `UPSTREAM_PROXY_IP`. Container traffic already uses `HTTP_PROXY=http://172.31.240.2:18080` internally.
+- **Why not put Chinese messages inside the `.ps1` files?** Windows PowerShell 5.1 mis-decodes BOM-less UTF-8 scripts containing non-ASCII characters, causing garbled output or syntax errors. Keep `.ps1` pure ASCII; localized values like Chinese adapter names belong in `.env` (read explicitly as UTF-8).
+- **Why set proxy idle timeout to 3600s?** Borrowed from Squid's long `read_timeout` practice: 1-hour idle timeout prevents the socket from dying during long model thinking pauses or quiet tool runs.
 
-1. Underlay adapter (`UNDERLAY_ADAPTER_NAME`) is `Up` and route to `UPSTREAM_PROXY_IP` goes through it.
-2. Exit IP seen through the gateway proxy equals `EXPECTED_EXIT_IP` (probed via `api.ipify.org`).
-3. Anthropic API endpoint returns `200`/`401`/`429` via the gateway proxy (two consecutive failures 4 seconds apart trigger isolation).
+### Why not just use existing sandbox solutions?
 
-On failure the watchdog:
+We reviewed three mainstream options before building this, and none met all three needs (single fixed static upstream IP + fail-closed isolation + zero pre-injected host identity):
 
-- Writes `QUARANTINE.lock` with timestamp and reason in the repository root.
-- Runs `docker stop --time 5 cc-claude`.
-- Keeps enforcing the lock: if someone runs `docker start cc-claude` manually or starts via any external script, the watchdog stops it again within ~5 seconds.
-- Does **not** auto-clear the lock when the network comes back. This prevents flapping links from silently re-exposing an authenticated session.
+- **Official `claude-code` devcontainer `init-firewall.sh`** ([anthropics/claude-code](https://github.com/anthropics/claude-code)): runs `iptables` + `ipset` inside the **same container** with `NET_ADMIN`/`NET_RAW`, whitelists resolved destination IPs, allows UDP 53 DNS and host subnet, and connects **directly to those IPs**. It does not force an upstream Basic-auth HTTP proxy and would exit via your WSL/NAT or tunnel node IP rather than a dedicated fixed proxy IP. Also, the workload container itself holds firewall capabilities. Here, `cc-claude` has zero capabilities and no default gateway, while a separate gateway holds all firewall authority.
+- **Official `sandbox-runtime` (`srt-proxy`)** ([anthropics/sandbox-runtime](https://github.com/anthropics/sandbox-runtime)): strong local sandbox, but its parent-proxy token file model supports `Bearer` tokens, not `Basic` username:password ISP proxy auth, and its proxy model leans on TLS interception (`--ca-fd`) plus Node >= 22.12 / Bun >= 1.4.4. We forward HTTPS via plain `CONNECT` without decrypting TLS and inject Basic auth at the gateway.
+- **Community Squid two-container setups** (e.g. [MyKEms/claude-code-sandbox](https://github.com/MyKEms/claude-code-sandbox)): similar sidecar idea (validates the two-container architecture), but Squid dials destination IPs directly unless `cache_peer` is configured, the gateway container itself has no `iptables` lock to one upstream `IP:port`, and some setups bind-mount host SSH keys or `~/.claude` and pass `ANTHROPIC_API_KEY` into the container. Here we add a gateway-wide iptables lock to one upstream endpoint, a Windows external watchdog with persistent quarantine locks, and empty default identity.
 
-### After a Windows reboot
+### Troubleshooting table
 
-- Docker containers have `restart: "no"`. After reboot they stay stopped until you start them.
-- The watchdog Scheduled Task (`AtStartup`) also starts. With no `QUARANTINE.lock` and no running business container, it idles quietly; if a lock exists it makes sure `cc-claude` remains stopped.
-- After reboot: start Docker Desktop, connect your tunnel client, confirm route via `Get-NetRoute` / `Find-NetRoute`, then run `Start-Sandbox.ps1`.
-
-### Recovering from quarantine
-
-First investigate the cause (`logs\watchdog-YYYYMMDD.log`, tunnel client connection state). If it was an expected tunnel reconnect or brief proxy outage and your link is healthy again:
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Recover-Sandbox.ps1"
-```
-
-`Recover-Sandbox.ps1` refuses to clear `QUARANTINE.lock` until it confirms: (a) the underlay adapter is `Up` and routes to the upstream IP, and (b) the gateway local proxy returns the exact expected exit IP. Only then does it delete the lock and call `Start-Sandbox.ps1` for full acceptance.
-
-### Running controlled fault drills yourself
-
-You can safely reproduce the drills in an **anonymous (pre-auth)** state to verify your installation:
-
-1. **Manual start under lock**: run `docker stop cc-claude`, create an empty `QUARANTINE.lock` file in the root, then run `docker start cc-claude`. Within ~5 seconds the watchdog stops it again. Use `Recover-Sandbox.ps1` afterwards to clear and re-accept.
-2. **Gateway restart transient**: while business is running, run `docker restart cc-netgw`. The exit-IP probe fails during gateway restart; the watchdog should write `QUARANTINE.lock` and stop `cc-claude`. This is intentional fail-closed behavior (do not restart the gateway casually while an authenticated session is active).
-3. **TUN link loss simulation**: disconnect your tunnel client from its UI. The watchdog detects adapter/route loss and quarantines `cc-claude` (typically within ~10–20 seconds). Reconnect the tunnel client, then run `Recover-Sandbox.ps1`.
-
----
-
-## 8. Injecting Claude authentication (do this last, after all network tests pass)
-
-By design, this repository ships **without** any Anthropic credential and defaults to `identityInjected = false` acceptance. Choose **one** authentication method at a time — Anthropic's official IAM precedence is `ANTHROPIC_AUTH_TOKEN` > `ANTHROPIC_API_KEY` > `apiKeyHelper` > subscription OAuth, and mixing them can cause unexpected billing or account selection.
-
-### Option A — Console API key (`ANTHROPIC_API_KEY`, pay-as-you-go)
-
-Best if you want token billing via Anthropic Console. To avoid writing the key into Git-tracked scripts, compose files, or image layers, create a **local untracked helper script** or pass the key interactively at exec time:
-
-```powershell
-# Example: pass key for one interactive session without saving it in any repo file
-$k = Read-Host "Paste ANTHROPIC_API_KEY (input hidden)" -AsSecureString
-$plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($k))
-& D:\Docker\Docker\resources\bin\docker.exe exec -it -e ANTHROPIC_API_KEY=$plain -e ANTHROPIC_AUTH_TOKEN= -u 10002:10002 -w /workspace cc-claude /usr/local/bin/claude
-$plain = $null
-```
-
-Note: `docker exec -e ...` passes the variable only to that process tree (it does not modify container `Config.Env` or image layers, and it disappears when the process exits). You can save a personalized launcher **outside** the repository folder if you prefer not to paste keys.
-
-### Option B — Claude Pro / Max / Ultra subscription OAuth (`claude auth login`)
-
-Credentials obtained via OAuth are stored inside `/home/claude/.claude/.credentials.json` on the persistent named volume `cc-claude-config` (mode `0600`).
-
-**Important browser hygiene warning:** during OAuth login, Claude prints a login URL that you open in a browser on the Windows host. Your default Windows browser may send your local `Accept-Language` (e.g., non-US locale), local timezone offset (`Intl.DateTimeFormat`), and connect directly from your **home broadband IP** (if system proxy is off, which our scripts enforce!).
-
-To keep the auth step consistent with your sandbox's US fixed-IP profile:
-
-1. Do **not** open the OAuth URL on a direct home connection. Use an isolated, clean browser profile configured with:
-   - US English language (`en-US`) and US Accept-Language.
-   - Timezone matching your upstream exit IP's region (`America/Chicago` for Dallas; override via launch environment/flags or profile settings).
-   - WebRTC disabled or restricted so it cannot leak a host/public IP outside the proxy.
-   - Traffic forced through the **same upstream proxy** (or an extension/proxy PAC pointing to `http://<UPSTREAM_PROXY_IP>:<UPSTREAM_PROXY_PORT>` with proxy auth prompt — avoid putting passwords on command lines, as process command lines are visible locally).
-2. Open the OAuth URL in that isolated profile, approve, paste the code back into `claude` in the sandbox.
-3. Verify inside the container that `~/.claude/.credentials.json` exists and `claude auth status` reports the expected account type. Ensure `ANTHROPIC_API_KEY` is not set in the container environment when using OAuth.
-
-Compliance note: per Anthropic's official terms, subscription OAuth tokens are intended for official Claude Code / Claude.ai usage. Check current official documentation and pricing before purchasing a plan.
-
----
-
-## 9. How this compares to common off-the-shelf approaches
-
-We reviewed existing public approaches before building this:
-
-- **Official `claude-code` devcontainer `init-firewall.sh`** ([anthropics/claude-code](https://github.com/anthropics/claude-code)): runs `iptables`+`ipset` inside a **single container** granted `NET_ADMIN`/`NET_RAW`, whitelists resolved GitHub/API IPs, and egresses **directly** to those IPs (with UDP 53 allowed and access to host subnet). It does not force traffic through an upstream Basic-auth HTTP proxy or a fixed static proxy IP, and the sandboxed container holds its own firewall capability. Here, the business container has **zero** capabilities and no default gateway, while a separate gateway holds all firewall authority and upstream credentials.
-- **Official `sandbox-runtime` (`srt-proxy`)** ([anthropics/sandbox-runtime](https://github.com/anthropics/sandbox-runtime)): a strong local sandbox runtime, but its proxy model focuses on TLS interception/MITM (`--ca-fd`) and parent proxy token files using `Bearer` tokens (`--parent-proxy`), not an upstream ISP HTTP proxy requiring `Basic` proxy authentication. This project forwards HTTPS transparently via HTTP `CONNECT` without decrypting TLS, and injects `Basic` auth at the gateway.
-- **Community Squid two-container setups** (e.g. [MyKEms/claude-code-sandbox](https://github.com/MyKEms/claude-code-sandbox)): similar two-container philosophy (a Squid proxy sidecar and a client container), which validates the architecture. However, Squid by default dials destination IPs directly unless configured with a `cache_peer` parent, has no `iptables` egress lock limiting the gateway container itself to a single upstream IP, and some setups bind-mount host SSH keys or `~/.claude` and pass `ANTHROPIC_API_KEY` into the container. This project keeps business identity empty by default, locks gateway iptables to one upstream `IP:port`, and adds an out-of-container Windows watchdog with persistent quarantine locks.
-
-Inspiration borrowed from Squid's `read_timeout` practice: `gateway_proxy.py` uses a **3600-second** socket idle timeout so long model thinking pauses or long-running tool executions don't drop the tunnel after two minutes.
-
----
-
-## 10. Troubleshooting
-
-| Symptom | Cause | Fix |
+| Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `Docker daemon is not reachable` | Docker Desktop not started or WSL engine still booting | Start Docker Desktop, wait until whale icon is steady, run `wsl --update --web-download` if WSL reports update required |
-| `ABORT: Underlay TUN adapter ... is not active or route ... is not via that adapter` | Tunnel client disconnected, TUN off, or Windows picked physical NIC route | Connect tunnel client in US mode with TUN enabled; verify with `Find-NetRoute -RemoteIPAddress <UPSTREAM_PROXY_IP>` |
-| `Start-Sandbox.ps1` throws `QUARANTINE.lock exists` | Previous probe failure or drill triggered lock | Check `logs\watchdog-*.log`; once link is healthy run `Recover-Sandbox.ps1` (do not simply delete the lock blindly) |
-| `Gateway local proxy did not confirm exact expected exit IP` | Upstream proxy down, bad auth file, or tunnel not carrying route to proxy IP | Verify `secrets/nm_auth.txt` is exactly `user:password`, test `curl -x http://user:pass@IP:PORT https://api.ipify.org` from host while tunnel is connected |
-| `curl: (7) Failed to connect to 1.1.1.1` printed during test | Expected result of negative network test | Not an error — confirms business container cannot bypass proxy |
-| Non-ASCII error in `.ps1` | Edited `.ps1` with non-ASCII characters or wrong encoding in PS 5.1 | Keep `.ps1` ASCII-only; put localized strings/adapter names in `.env` (read via UTF-8 by `Common.ps1`) |
-| `Gateway image build failed` during `apt-get` | Cross-border upstream reset / congestion | Re-run `Build-Sandbox.ps1`; ensure tunnel client stays connected during build (build-time apt traffic goes via upstream proxy, which itself rides over the underlay) |
-| OAuth browser opens with wrong locale/IP | Host default browser bypasses proxy | Use the isolated clean browser profile described in Section 8, Option B |
+| `Docker daemon is not reachable` | Docker Desktop stopped, WSL booting, or wrong `DOCKER_EXE` | Let `Start-Claude.cmd` auto-start it, or start Docker Desktop manually; run `wsl --update --web-download` if WSL asks for update; check `.env` `DOCKER_EXE` |
+| `Underlay TUN adapter ... route ... not via that adapter` | Tunnel disconnected, TUN off, or Windows route picked physical NIC | Connect US node with TUN on; check `Find-NetRoute -RemoteIPAddress <UPSTREAM_IP>` and align `UNDERLAY_ADAPTER_NAME` |
+| Adapter shows connected in GUI, route missing | NIC disabled/re-enabled externally | Disconnect/reconnect from inside tunnel client UI, then run `Recover-Sandbox.ps1` or `Start-Claude.cmd` |
+| `Gateway local proxy did not confirm exact expected exit IP` | Bad auth file, proxy down, or wrong exit IP | Verify `secrets\nm_auth.txt` is one line `user:password`; test `curl.exe -x http://user:pass@IP:PORT https://api.ipify.org` on host while tunnel is connected |
+| `apt-get` timeout in `Build-Sandbox.ps1` | Cross-border congestion on large downloads | Keep tunnel connected and re-run `Build-Sandbox.ps1` (cached layers are reused) |
+| OAuth page opens in Chinese / from home IP | Used default host browser directly | Use the dedicated clean `en-US` browser profile routed through your upstream fixed IP (Section 4, Option B) |
 
 ---
 
-## 11. Security boundaries (honest limits)
+## 10. Repository layout
 
-- **Protects**: outbound IP path of Claude Code inside the sandbox (no direct fallback to home broadband), upstream credential confidentiality from the business container and image layers, container filesystem scope (read-only rootfs, only `workspace/` and `claude` config volume writable), and automatic fail-closed stopping on link/IP failure.
-- **Does not automatically protect**: the host browser's locale/IP fingerprint during OAuth login unless you configure a clean browser profile as described above; DNS or telemetry from other host applications outside the sandbox; behavior if you deliberately mount extra host directories or run with `--privileged`.
-- **Operational hygiene**: never commit `.env` or `secrets/nm_auth.txt`; review `git status` before pushing your own fork; keep your tunnel client's subscription credentials and upstream proxy password off screenshots and logs.
+```text
+.
+├── OneClick-Setup.cmd           # Double-click 1: initial setup wizard entry (scripts/OneClick-Setup.ps1)
+├── Start-Claude.cmd             # Double-click 2: verified one-click start & enter Claude (scripts/OneClick-Start.ps1)
+├── Stop-Claude.cmd              # Double-click 3: stop both containers
+├── .env.example                 # Config template (copy to .env; never commit real .env)
+├── .gitattributes               # LF for *.sh/*.py, CRLF for *.ps1/*.cmd
+├── .gitignore                   # Ignores .env, .env.bak*, credentials, binary, locks, logs, workspace
+├── compose.yaml                 # Two-container topology, internal network, cap drops, US locale/TZ env
+├── build/
+│   ├── Dockerfile.claude        # Business image: Debian slim + en_US.UTF-8 + America/Chicago + binary
+│   ├── Dockerfile.gateway       # Gateway image: Python 3 + iptables + curl + CA certs
+│   ├── gateway_entry.sh         # Configures iptables allow rule to upstream IP:port from env
+│   ├── gateway_proxy.py         # Non-root (uid 10001) HTTP CONNECT relay with Basic upstream auth
+│   └── settings.json            # Seed settings disabling auto-updater
+├── scripts/
+│   ├── Common.ps1               # UTF-8 .env reader + Ensure-DockerRunning (auto-starts Docker Desktop)
+│   ├── OneClick-Setup.ps1       # Initial setup logic (never overwrites .env/creds unless -Reconfigure, backs up first)
+│   ├── OneClick-Start.ps1       # Fail-closed launcher (-SkipEnter starts sandbox without interactive window)
+│   ├── Fetch-ClaudeBinary.ps1   # Downloads official binary + manifest, pure .NET SHA-256/size check
+│   ├── Build-Sandbox.ps1        # Image build via BuildKit secrets + zero password leak checks
+│   ├── Start-Sandbox.ps1        # Core hard-gate acceptance startup (all launchers delegate here)
+│   ├── Stop-Sandbox.ps1         # Clean stop of both containers
+│   ├── Enter-Claude.ps1         # Interactive claude session via docker exec -it
+│   ├── Watchdog.ps1             # External watchdog loop (TUN route, exit IP anti-flap check, health URL)
+│   ├── Install-Watchdog.ps1     # Registers SYSTEM Scheduled Task with built-in powershell.exe
+│   └── Recover-Sandbox.ps1      # Verifies link + gateway exit IP before clearing lock and re-accepting
+└── secrets/
+    └── nm_auth.example.txt      # Single-line username:password format example
+```
+
+---
+
+## 11. Honest limits and everyday hygiene
+
+**What this setup genuinely protects:**
+- Outbound IP path of Claude Code inside the container (fixed dedicated IP only; no fallback to home broadband when tunnel drops).
+- Upstream proxy password confidentiality from the business container, environment variables, and image layers.
+- Host filesystem safety: read-only container rootfs, non-root user, `cap_drop: [ALL]`, `no-new-privileges`, writable access only to `workspace/` and its own `claude` config volume.
+- Fail-closed stopping and persistent lock enforcement on link/IP anomalies.
+
+**What it does not automatically protect (your job):**
+- Host browser fingerprints during OAuth login (unless you follow the clean browser profile steps above).
+- Network behavior of other apps on your Windows host (the sandbox only governs containers).
+- Deliberate weakening by you: mounting host drives or SSH keys into `compose.yaml`, setting `privileged: true`, or deleting `QUARANTINE.lock` by hand without fixing the network.
+- **Account-level risk**: grey-market purchased accounts, suspicious payment methods, or abusive request patterns can still get accounts banned regardless of network quality. Use legitimate accounts, follow Anthropic's Terms of Service and applicable regional laws.
+
+**Everyday habits that matter:**
+- Never commit or share `.env` or `secrets\nm_auth.txt` (`.gitignore` blocks them and `.env.bak*` backups, but still check `git status` before pushing to a fork).
+- Mask proxy passwords, your dedicated proxy IP, and tunnel subscription details in screenshots when asking for help.
+- Avoid "free IP change" perks from your proxy provider unless you really mean it. A new IP is a new identity — if you do change it, update `UPSTREAM_PROXY_IP` and `EXPECTED_EXIT_IP` in `.env` (and align `TZ` with the new IP's region), then run `Start-Claude.cmd` (Compose automatically recreates the gateway with the new environment and runs acceptance; no image rebuild or binary re-download needed).

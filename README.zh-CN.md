@@ -1,450 +1,531 @@
-# Claude Code 固定 IP 硬隔离沙箱（中文详细说明）
+# Claude Code 固定 IP 防封沙箱（在国内把 Claude 稳稳跑起来）
 
 **简体中文** | [English](README.md)
 
-本项目在 Windows（Docker Desktop + WSL2）上用**双容器架构**运行 Claude Code，核心目标是：**固定独享海外出口 IP + 链路异常立即硬隔离断网 + 永不回退家庭宽带直连 + 默认零账号身份**。
+一句话说清这个仓库是干嘛的：**让你在中国大陆也能正常用官方正版 Claude Code，同时尽量别因为网络和环境问题被官方风控盯上、把号“抬”了。**
 
-> 说明：这里的“纯净美国环境”指 **Claude Code 所在的沙箱容器内部**（`en_US.UTF-8`、`America/Chicago` 达拉斯时区、纯英文环境变量、全 ASCII 代码与路径、主机名 `desktop-us01`），不会去改动你宿主机中文 Windows 的系统语言和时间显示。本说明文档是给人看的，不会挂载进沙箱容器。
+这里的“被抬”，就是大家平时说的号被风控盯上：用着用着弹验证、提示异常、限流，严重的直接封号。我们自己的号也得吃饭，所以做了这套东西，在主力机上实打实跑了很久，把踩过的坑都填平了，连一键脚本也给你写好了。
+
+顺带说一句：**这个笼子虽然是为了 Claude Code 搭的，但装别的 AI 工具也一样好用。** Codex CLI、Gemini CLI、Aider 这类命令行 AI 都能直接放进同一个“固定 IP 防直连房间”里跑，具体怎么放后面第 5 节专门写了。
+
+> 先说一句大实话：没有任何办法能保证 100% 不封号。Claude 官方从不公开自己的风控打分表，最后还要看你的账号是怎么来的、用什么卡充的值、平时怎么用。这套沙箱管的是**网络和运行环境**这一大块：让 Claude 看到的你永远是一个固定、干净、稳定的美国网络环境，并且隧道一断就宁可断网也绝不直连暴露国内真实 IP。环境这块稳了，号才不容易莫名其妙出事。
 
 ---
 
-## 1. 架构与防护原理
+## 1. 为什么在国内直连或用普通梯子跑 Claude 容易“被抬”？
+
+很多人号用着用着没了，真不一定是干了什么违规操作，而是下面这几个坑踩中了：
+
+1. **IP 到处乱跳，像人一会儿在美国一会儿在东南亚**
+   普通机场或很多代理默认是自动选节点、负载均衡。今天这个节点出口是洛杉矶，明天换成另一个州的机房，过半小时网络一抖又换了个国家。你人坐在国内没动，账号背后却像在全球“瞬移”。换得多了，风控很容易判定账号被盗或多人共享。
+
+2. **一大堆人挤同一个出口 IP，“一人生病全家吃药”**
+   便宜或公共节点后面可能同时挂着几百上千个人。里面只要有几个号做批量注册、盗刷或者疯狂滥用，这个 IP 在官方眼里就脏了。你跟别人合租一个“门牌号”，别人违规你也跟着受牵连。所以想要稳，最好用**独享的静态固定 IP**（一个人用、长期不变的那种）。
+
+3. **梯子一抖，请求直接拿你家里的宽带真实 IP 发出去了（最伤）**
+   这是最常见的“破功”现场：代理软件卡了、断了，或者某个连接没走代理，Claude 客户端重试时直接连国内公网出口。Anthropic 服务器突然看到一个中国大陆家庭宽带的 IP 在调接口，前面装得再像美国也没用，一暴露一个准。
+
+4. **跨境明文代理卡断，拼命重连看着就像异常程序**
+   很多海外独享静态 IP 给的是**明文 HTTP / SOCKS5 端口**（端口外面没有 TLS 加密层）。我们实测过：国内宽带直连这种端口，发个小请求测一下能通，但一跑大文件下载或者 Claude 流式长回答，大包流走到半路就被跨境链路掐断（TCP Reset）。断了客户端就疯狂重连，又卡又容易触发异常行为判断。
+
+5. **IP 在美国，电脑却满嘴中文、挂中国时区**
+   代理 IP 在得克萨斯州，结果容器里语言是 `zh-CN`、时区是中国时间、主机名带着你电脑的中文拼音。这些细节单独看不一定直接封号，但凑在一起就是个明显的矛盾信号。顺手收拾干净没坏处。
+
+这套沙箱就是对着这五条痛点去设计的。
+
+---
+
+## 2. 它具体是怎么护住你的？（说人话版）
+
+你不用看懂 Linux 网络也能用，只要知道我们给它上了**四道保险**：
+
+- **第一道：Claude 待的“房间”本身没有出门的路。**
+  运行 Claude Code 的业务容器（`cc-claude`）放在一个 Docker `internal: true` 内网里，**路由表里连默认网关都没有**。就算它在里面跑代码时想绕过代理直接联网（比如 `unset HTTP_PROXY`），数据包也根本发不到外网。我们还每次启动都会实测“去掉代理直连 `1.1.1.1` 必须失败”来验证这一点。
+- **第二道：唯一的大门只通向你买的那一个固定 IP。**
+  业务容器要出去，必须经过隔壁的网关容器（`cc-netgw`）。这个网关自己也上了锁：用 Linux `iptables` 防火墙把出口全封死，**只允许连你配置的上游代理 `IP:端口`**。你的代理账号密码也只放在网关里，Claude 进程看不到密码，甚至看不到真实上游 IP 和端口。
+- **第三道：Windows 宿主机上站着一个关不掉的“保安”（看门狗）。**
+  看门狗是一个 Windows 开机自启的计划任务（`ClaudeSandboxWatchdog`，用系统最高权限 SYSTEM 跑），它不在容器里，所以 Claude 无论如何也杀不掉它。它每隔几秒就检查：隧道网卡还好吗？去上游代理的路是不是走隧道？查到的出口 IP 跟你的固定 IP 一字不差吗？官方 API 通吗？
+  **只要不对劲，它立刻写一个隔离锁 `QUARANTINE.lock`，并在几秒内停掉 Claude 容器**。这里有个细节我们专门调过：查出口 IP 的第三方网站偶尔会自己抽风返回网页报错，所以**查到真实的“另一个 IP”时立刻拉闸；只是查询超时或返回乱码时，隔 3 秒再查一次，连续 3 次都拿不到正常 IP 才拉闸**——既不让 IP 真漂移漏过去，也不让查 IP 的网站替你背锅停掉跑了一半的活。 锁没解开之前，你就算手动去启动容器，它也会马上给你按停——哪怕隧道后来又自己连上了，它也不自动放行，必须你确认链路没问题再恢复。这就彻底堵死了“网络半通不通时悄悄用错 IP 跑任务”。
+- **第四道：容器里布置成一套干净的美国英文桌面。**
+  里面是 `en_US.UTF-8` 英文环境、`America/Chicago`（美国达拉斯）时区、12 小时 AM/PM 时间显示、普通英文主机名 `desktop-us01`，关掉了自动更新（防止它偷偷换掉我们核对过哈希的官方原版程序）。注意：**这只是改容器里面，不会动你 Windows 电脑本身的中文界面和时间显示。**
+
+还有前面第 4 点提到的明文跨境代理卡断问题，我们的解法是**两层配合**：
 
 ```text
-+--------------------- Windows 宿主机 (Docker Desktop on WSL2) -------------------+
-|  外部看门狗（Windows 计划任务，SYSTEM 权限，运行系统 powershell.exe）            |
-|    - 检查底层加密隧道网卡是否 Up，且到上游代理 IP 的路由确实走该隧道网卡          |
-|    - 通过网关本地代理查询公网出口 IP，必须精确等于 EXPECTED_EXIT_IP               |
-|    - 检查经网关代理访问 Anthropic API 是否可达（200/401/429）                     |
-|    - 任何硬指标异常：立即写入 QUARANTINE.lock 并 docker stop cc-claude            |
-|                                                                                |
-|  +---------------- cc-claude（业务容器，uid=10002） ----------------+            |
-|  |  官方原版 Claude Code Linux x64 二进制（下载时已核对官方 SHA-256） |            |
-|  |  LANG=en_US.UTF-8  TZ=America/Chicago  hostname=desktop-us01      |            |
-|  |  HTTP_PROXY=http://172.31.240.2:18080（NO_PROXY 为空）            |            |
-|  |  只连 internal: true 内网（172.31.240.0/24），路由表无默认网关    |            |
-|  |  不代理直连公网必定失败；不挂载 docker.sock；只读根文件系统       |            |
-|  +-------------------------+----------------------------------------+            |
-|                            | 只发 HTTP CONNECT / 普通 HTTP 到网关 18080           |
-|                            v （业务容器里没有任何上游代理密码或上游 IP）         |
-|  +---------------- cc-netgw（网关容器，代理进程 uid=10001） -------+              |
-|  |  本地代理监听 172.31.240.2:18080（空闲超时 3600 秒，不断长思考）  |              |
-|  |  上游密码只通过 Docker Secret 挂载到本容器的 /run/secrets/nm_auth|              |
-|  |  iptables OUTPUT 默认全 DROP：                                  |              |
-|  |    只允许 TCP 到 $UPSTREAM_PROXY_IP 的 $UPSTREAM_PROXY_PORT 端口 |              |
-|  |  IPv6 全 DROP；内核 ip_forward=0（不能转发绕路）                 |              |
-|  +-------------------------+----------------------------------------+            |
-|                            |                                                      |
-|              cc_egress 网桥（172.31.241.0/24，只挂网关）                          |
-|                            |                                                      |
-+----------------------------|----------------------------------------------------+
-                             v
-       [ 宿主机底层加密 TUN 网卡：UNDERLAY_ADAPTER_NAME（例如翻墙客户端 TUN 网卡） ]
-                             |  （只负责把到上游代理 IP 的 TCP 连接加密运出去）
-                             v
-                  上游独享静态代理 IP:端口
-                  （支持 HTTP CONNECT + Basic 用户名密码认证）
-                             |
-                             v
-                    公网 / api.anthropic.com
-                    （网站只看到你的上游固定 IP）
+[ 你的 Windows 电脑 ]
+   |
+   |  底层先走一层加密隧道（翻墙客户端开 TUN 模式，网卡名填进 .env）
+   v
+[ 把发往上游固定代理 IP 的明文连接加密运出国 ]  <-- 隧道只当“运输工”
+   |
+   v
+[ 上游独享静态代理 IP:端口 ]（负责用户名密码认证）
+   |
+   v
+[ Anthropic / 互联网 ]  <-- 对方看到的永远是这个独享固定 IP，不是隧道节点 IP
 ```
 
-### 为什么双容器分离很关键
-
-- **业务容器（`cc-claude`）零权限、零默认网关**：`cap_drop: [ALL]`、非 root（uid 10002）、只连 `internal: true` 的 Docker 内部网桥。就算 Claude 里的命令故意 `unset HTTP_PROXY` 想直连，路由表里没有默认网关，包根本出不去。
-- **网关容器（`cc-netgw`）自己也被防火墙锁死**：不仅业务只走网关，网关自己的 `OUTPUT` 链也默认全 DROP，只放行去 `UPSTREAM_PROXY_IP:PORT` 这一条 TCP 连接。网关想连别的任何公网 IP 都会被自己的 iptables 拦下（实测 `curl http://1.1.1.1` 超时失败）。
-- **密码不落镜像层、不进业务环境变量**：构建镜像时用 BuildKit `--secret id=proxy_env` 临时挂载 apt 代理配置，构建脚本最后 `finally` 强制删除临时文件，并用 `docker history` 和镜像环境变量反向扫描确认密码没有残留在镜像里。运行时上游密码以 Docker Secret 文件挂进网关，代理进程读完密码后**主动降权到 uid=10001** 再监听端口。
-- **外部看门狗在宿主机上**：跑在 Windows 计划任务里（`SYSTEM` 权限），沙箱里的 Claude 进程没有任何办法杀掉它或改它的脚本；看门狗锁死后，手动 `docker start` 也会被它按停。
-
-### 为什么要套一层底层 TUN 加密隧道（可选但实测强烈建议）
-
-很多海外静态 ISP 代理的端口只提供**明文 HTTP / SOCKS5**（端口本身没有 TLS 加密外层）：
-
-- 家庭宽带直连这种明文跨境代理端口时，小包（比如 API 返回 `401` 状态码）经常能通，造成“链路没问题”的假象；
-- 一旦下载大文件或 Claude 流式长回复持续传输，明文跨境 TCP 流很容易被链路干扰 **TCP Reset 中途掐断**。
-
-解决办法是两层配合：
-
-1. **底层**：你电脑上已连接的 TUN 模式隧道客户端（网卡名写进 `.env` 的 `UNDERLAY_ADAPTER_NAME`）把发往 `UPSTREAM_PROXY_IP:PORT` 的底层连接加密运出国。它只当“加密运输管道”。
-2. **上层**：网关代理仍然只连 `UPSTREAM_PROXY_IP:PORT` 并用你的独享代理账号密码认证。
-
-这样访问目标网站（包括 `api.ipify.org` 查出口 IP 和 Anthropic API）时，对方看到的**永远是你的独享静态代理 IP**，而不是隧道客户端节点的 IP。`Start-Sandbox.ps1` 和看门狗都会严格校验出口 IP 字符串**完全等于** `EXPECTED_EXIT_IP`，差一个字符都判失败。
+隧道只负责把路修通、不让运营商重置明文连接；真正面对 Anthropic 的，始终是你那一个固定的独享 IP。`Start-Sandbox.ps1` 和看门狗都会死磕一件事：查到的出口 IP **必须跟 `.env` 里的 `EXPECTED_EXIT_IP` 一模一样**，差一个字符都拒绝启动或直接拉闸。
 
 ---
 
-## 2. 目录与文件说明
+## 3. 小白第一次装：先看准备清单，再用一键脚本
 
-```text
-.
-├── .env.example                 # 配置模板（复制成 .env 填真实值；.env 不进 Git）
-├── .gitattributes               # 强制 *.sh / *.py 用 LF 换行，防止 Windows clone 后脚本坏掉
-├── .gitignore                   # 忽略 .env、真实密码文件、二进制、锁文件、日志、workspace
-├── compose.yaml                 # 双容器编排：内网隔离、权限收敛、资源上限、美式时区语言
-├── build/
-│   ├── Dockerfile.claude        # 业务镜像：Debian slim + en_US.UTF-8 + America/Chicago + 二进制
-│   ├── Dockerfile.gateway       # 网关镜像：Python3 + iptables + curl + CA 证书
-│   ├── gateway_entry.sh         # 启动时按环境变量配 iptables，然后 exec 启动 Python 代理
-│   ├── gateway_proxy.py         # 降权到 10001 的 HTTP CONNECT 转发器，向上游注入 Basic 认证
-│   └── settings.json            # 预置 Claude 配置（关闭自动更新，保证二进制哈希固定）
-├── scripts/
-│   ├── Common.ps1               # 统一读取 .env（显式按 UTF-8 解码，兼容中文网卡名）
-│   ├── Fetch-ClaudeBinary.ps1   # 从官方地址下载二进制与 manifest 并核对 SHA-256 和文件大小
-│   ├── Build-Sandbox.ps1        # 构建两个镜像 + 镜像层密码泄露检查 + 无网络运行自检
-│   ├── Start-Sandbox.ps1        # 硬门检查隧道 → 起网关验出口 IP → 起业务做全套匿名验收
-│   ├── Stop-Sandbox.ps1         # 干净停止两个容器（保留工作区与配置卷）
-│   ├── Enter-Claude.ps1         # 进入运行中的业务容器交互式运行 claude
-│   ├── Watchdog.ps1             # 外部看门狗主循环（隧道、出口 IP、API 三重检查）
-│   ├── Install-Watchdog.ps1     # 注册/修复 SYSTEM 计划任务（使用系统 powershell.exe）
-│   └── Recover-Sandbox.ps1      # 验证链路和出口 IP 干净后才删隔离锁并重新验收启动
-└── secrets/
-    └── nm_auth.example.txt      # 凭据格式示例（单行 username:password）
-```
+如果你不想一行行敲命令，仓库根目录给你准备了三个**双击就能运行**的 Windows 批处理文件：
 
-**所有 `.ps1` 脚本和代码文件都是 100% 纯 ASCII**，所以 Windows 自带的 **PowerShell 5.1（`powershell.exe`）** 和 **PowerShell 7（`pwsh.exe`）** 都能直接运行，不需要额外装运行时，也不会出现 PS 5.1 把无 BOM 的中文 UTF-8 脚本读成乱码的问题。你的中文 TUN 网卡名只放在 `.env` 里，由 `Common.ps1` 用 UTF-8 显式读出来。
+| 双击哪个文件 | 什么时候用 | 它会替你干什么 |
+| --- | --- | --- |
+| **`OneClick-Setup.cmd`** | **这辈子只跑一次的首次安装** | 一步步引导你填参数和密码 → 下载 Claude 官方原版程序并核对哈希 → 构建两个镜像 → 装系统看门狗 → 做第一次全套联网体检 |
+| **`Start-Claude.cmd`** | **以后每次要用 Claude 时双击** | 自动叫醒 Docker Desktop → 检查隧道和固定 IP → 全套安全验收（不过绝不打开 Claude）→ 弹出一个新黑框直接进入 Claude |
+| **`Stop-Claude.cmd`** | **用完想关掉省资源时双击** | 干净停掉两个容器。你的工作文件（`workspace`）和 Claude 登录配置都会留着，下次接着用 |
 
----
+### 3.1 开始前，确认这几样东西已经就位
 
-## 3. 准备工作（前置条件）
-
-1. **Windows 10/11 64 位**，主板 BIOS 开启 CPU 虚拟化（Intel 是 `Intel Virtualization Technology` / **VT-x** = Enabled，不是 VT-d；AMD 是 SVM）。改完按 `F10` 正常热重启保存（华硕部分老板子冷拔电源容易掉 CMOS，尽量别拔电源线）。进系统后可用 `Get-Service hvhost,vmcompute` 或 `systeminfo` 确认 Hyper-V 虚拟机监控程序已运行。
-2. **现代版 WSL 2**（支持 `wsl --version` 的 Store/Web 版，老 Win10 自带 inbox WSL 不支持 `--version` 会导致 Docker 报 `WSL update required`）。管理员 PowerShell 运行：
+1. **Windows 10 / 11 64 位电脑**，BIOS 里开了 **VT-x 虚拟化**（Intel 叫 `Intel Virtualization Technology`，AMD 叫 SVM；注意不是 VT-d）。改完正常热重启保存就行。**华硕老板子提醒一句**：有些板子冷拔电源线会丢 BIOS 设置（时间回跳、UEFI 被重置），改完 BIOS 别拔电源线、别关插排，热重启最稳。
+2. **现代版 WSL 2**。用管理员身份打开 PowerShell（开始菜单右键 Windows PowerShell (管理员)），跑这两行：
    ```powershell
    wsl --update --web-download
    wsl --set-default-version 2
    ```
-3. **Docker Desktop**（WSL2 后端）已安装并能正常启动。想装到 D 盘不占 C 盘空间，可以在安装时用官方安装器参数指定目录，例如：
+   跑完重启一次电脑。如果老 Win10 报 `WSL update required` 或 `wsl --version` 不认识，基本就是系统自带老版 WSL 的问题，上面这两条命令就是专门治它的。
+3. **Docker Desktop** 已安装（WSL2 后端）。装 C 盘还是别的盘都行，比如装 D 盘可以用官方安装器：
    ```powershell
-   # 示例：把程序装在 D:\Docker\Docker，把 WSL 虚拟磁盘放在 D:\Docker\wsl
+   # 示例：程序装 D:\Docker\Docker，虚拟磁盘放 D:\Docker\wsl
    # "Docker Desktop Installer.exe" install --quiet --installation-dir="D:\Docker\Docker" --wsl-default-data-root="D:\Docker\wsl" --backend=wsl-2
    ```
-   建议给 Docker 分配 4 核 CPU / 6 GB 内存左右（实测配置）。
-4. 一个**支持 HTTP CONNECT 和 Basic 用户名密码认证的独享静态代理 IP:端口**（最好固定 IP 不漂移，这样 IP 归属地和时区能长期保持一致）。模板默认端口写的是 `48112`，可在 `.env` 改。
-5. 如果家庭宽带直连上游代理端口不稳定（大包被重置），需要一个**开启 TUN 模式的隧道客户端**在 Windows 上运行，并选美国节点（直连/全局或规则能覆盖上游代理 IP 的路由模式）。
+   第一次先手动打开 Docker Desktop 让它初始化好（任务栏小鲸鱼图标不动了再点）。建议给 Docker 分 4 核 CPU、6GB 内存左右。
+4. **一个独享静态 IP 的代理**，要支持 HTTP `CONNECT` 和 `用户名:密码` 认证（Basic Auth）。买的时候看清楚是“独享静态 IP / Static ISP / Dedicated IP”，别买成动态轮换或多人共享池。记好四样东西：**IP、端口、用户名、密码**。
+5. **一个能开 TUN 模式的隧道客户端**（就是你的加密梯子客户端），用来在前面说的明文跨境链路上包一层加密。连接**美国节点**（直连/全局或规则能覆盖上游代理 IP 的模式），并**开启 TUN 模式**。
+
+把仓库代码下载下来，解压到**一个简单、短、不带特殊符号的英文路径**（强烈推荐 `D:\claude-sandbox` 这种），别解压到很深的“桌面\新建文件夹 (1)\最终版”里。如果会 git，直接：
+
+```powershell
+git clone https://github.com/wwwycj/claude-code-fixed-ip-sandbox.git D:\claude-sandbox
+```
+
+### 3.2 第一次安装：双击 `OneClick-Setup.cmd`
+
+双击它之后会出现一个黑框，屏幕可能弹一次系统的 **UAC 蓝色弹窗（“是否允许此应用对你的设备进行更改”）**，点**“是”**（因为看门狗要用 SYSTEM 权限注册开机任务）。
+
+它会先列出你电脑现在的网卡列表让你挑隧道网卡名，然后问 5 个问题。下面这张表告诉你每句英文在问啥、该怎么填：
+
+| 屏幕上显示的英文 | 它在问什么 | 你怎么填（举例） |
+| --- | --- | --- |
+| `1. Upstream static proxy IPv4 address` | 你买的独享代理的 IP 是多少？ | 填代理商家给你的数字 IP，比如 `203.0.113.10`（这只是文档示例 IP，必须换你自己的） |
+| `2. Upstream proxy port [default 48112]` | 代理端口是多少？ | 商家给啥填啥；直接回车就用默认的 `48112` |
+| `3. Expected exit IP seen by websites [default ...]` | 网站最后看到的出口 IP 应该是多少？ | 独享静态 IP 一般直接**回车**就行（跟第 1 个一样）。除非商家明说入口和出口 IP 不同，那填实际出口 IP |
+| `4. Underlay TUN adapter Name...` | 你的隧道网卡叫什么名字？ | 照屏幕上方的网卡表 `Name` 那一列**一字不差地抄**（中文名也能填，后面统一按 UTF-8 读写） |
+| `5. docker.exe path [default ...]` | Docker 的命令行程序在哪？ | 一般它自己已经猜对了，直接**回车** |
+| `Proxy username` | 代理用户名 | 输入商家给的用户名，回车 |
+| `Proxy password (hidden while typing)` | 代理密码 | **输入时屏幕上什么都不会显示（连星号都没有），这是正常的安全设定**，你只管打字（或 Ctrl+V 粘贴后右键确认）回车即可 |
+
+填完之后你就可以去喝口水了，它会自动往下跑：
+1. 把 `.env` 写到本地，把 `secrets\nm_auth.txt` 写到本地并锁权限（只有你自己和 SYSTEM 能读）。这两个文件都已经写在 `.gitignore` 里，**永远不会被 git 提交上去**。
+2. 自动检查/启动 Docker Desktop。
+3. 从 Claude 官方源 `downloads.claude.ai` 下载原版 Linux 程序（约 326 MB），**严格核对官方 SHA-256 和精确字节数**，对不上就报错停下来。
+4. 构建网关和 Claude 两个镜像。构建时账号密码通过临时内存秘密挂载，用完立刻删，最后还会扫镜像历史记录确认密码零残留。
+5. 安装好 SYSTEM 看门狗，跑第一次完整匿名验收。
+
+> 如果你之前已经手动配好了 `.env` 和密码文件，再双击 `OneClick-Setup.cmd` 它会自动识别出来，不会重问也不会覆盖，直接接着做后面的步骤。真想重新填一遍，在 PowerShell 里带 `-Reconfigure` 参数运行它就行，旧 `.env` 也会先备份成 `.env.bak_日期时间`（同样被 `.gitignore` 忽略，不会误传）。
+
+如果下载官方程序那步卡住了，先确认你的隧道客户端连着且开着 TUN；还不通就看看后面的手动第 5 步，用代理账号密码下载。
+
+### 3.3 以后每天怎么用：双击 `Start-Claude.cmd`
+
+以后每次要用 Claude，顺序就两步，**顺序千万别反**：
+
+1. **先把隧道客户端连好**（美国节点，TUN 开着）。Docker Desktop 忘了开没关系，脚本会自己叫醒它，等它准备好（最多等 150 秒）。
+2. **双击 `Start-Claude.cmd`**。
+
+它会先跑一遍全身体检：隧道网卡在不在线、去代理的路是不是走隧道、网关查出来的出口 IP 是不是你那个固定 IP、业务容器绕开代理直连外网是不是**必定失败**、官方接口通不通、系统时区和语言对不对、看门狗在不在值班。
+
+- **全部通过时**：你会看到一行绿字：
+  `ANONYMOUS SANDBOX ACCEPTANCE PASSED`
+  然后**它会自动弹出一个新的 PowerShell 黑框进入 Claude Code**，原来的一键启动窗口等 3 秒自己关掉。你就直接在新窗口里正常用 `claude` 就行。
+- **没通过时**：看到红字 **`BLOCKED - Claude was NOT started`**，先别慌，也别觉得电脑坏了。**这恰恰说明保护机制在救命**——它发现网络不够干净，宁可不让你上，也不拿你的号去冒险。下面它列了 3 条检查点，照着查完修好再双击一次就行。
+
+> 想给桌面建快捷方式？右键 `Start-Claude.cmd` → 发送到 → 桌面快捷方式，以后在桌面上双击就行，不碍事。
+
+### 3.4 黑框里常见英文提示对照（看不懂英文也不怕）
+
+脚本都是纯英文写的，这样 Windows 自带老版本 PowerShell 才不会乱码。给你把常见句子翻译成人话：
+
+| 屏幕上的提示 | 人话意思 | 你要做什么 |
+| --- | --- | --- |
+| `ANONYMOUS SANDBOX ACCEPTANCE PASSED` | 体检全部通过！出口固定 IP 正确，绕过代理直连外网已被封死 | 放心用，后面会自动打开 Claude |
+| `Setup script finished with exit code 0` | 一键安装全部成功完成 | 以后双击 `Start-Claude.cmd` 就行 |
+| `[INFO] Docker daemon not ready. Launching Docker Desktop...` | Docker 还在睡觉，正在帮你打开它 | 等几十秒到两分钟，不用点别的东西 |
+| `Underlay tunnel adapter '...' is not Up` | 你的隧道网卡没连上（名字跟你填的对不上，或者梯子没开 TUN） | 打开隧道客户端连美国节点、开 TUN；名字不对就改 `.env` 里的 `UNDERLAY_ADAPTER_NAME` |
+| `QUARANTINE.lock present. Running link verification...` | 检测到之前留过隔离锁，正在重新验证链路干不干净 | 不用手动删锁，链路真好的话它会自动开锁并继续启动 |
+| `BLOCKED - Claude was NOT started` | 体检没过，为保护账号拒绝启动 Claude | 看下面 `Reason:` 那一行的原因，按 3 条提示排查 |
+| `ABORT: Underlay TUN adapter ... route ... is not via that adapter` | 虽然梯子显示连着，但去上游代理 IP 的路被 Windows 分给了物理宽带网卡 | 在隧道客户端里断开重连，确认开的是 TUN 模式（不是只改了系统代理） |
+| `Gateway local proxy did not confirm exact expected exit IP` | 网关连上游代理没成功，或者查回来的 IP 不是固定的那个 IP | 检查代理账号密码有没有填错（`user:password` 一行）、代理是不是过期了、商家是不是偷偷换了出口 IP |
+| 看到 `curl: (7) Failed to connect to 1.1.1.1` 但最后显示 PASSED | 这是我们故意测试“不走代理直连”能不能通，结果连不上说明防直连有效 | 正常现象，不用管 |
+
+### 3.5 不想用了怎么关？
+
+双击 `Stop-Claude.cmd` 就行。两个容器停掉，镜像、你的 `workspace` 文件夹和登录信息都不会删。下次想用再双击 `Start-Claude.cmd`（记得先连隧道）。
 
 ---
 
-## 4. 一步一步完整操作流程
+## 4. 进去以后怎么登录 Claude？（这一步最容易破功，仔细看）
 
-请用 **PowerShell 5.1** 执行以下命令（命令里写 `powershell` 指的就是系统自带 `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`）。其中**第 3、7 步建议用“以管理员身份运行”的 PowerShell 窗口**。
+沙箱本身**不带任何账号密码**，刚装好时跑 `claude` 能打开界面、看帮助，但调不了模型，要登录你自己的账号。
 
-### 第 1 步：下载代码到本地
+**铁律：一定要先确认网络体检全部绿了，再登录。** 顺序反了，账号先在裸奔网络上留过一次记录，后面再怎么隔离都白搭。
+
+登录方式二选一，**别同时混着用**（Claude 内部认钥匙有优先级：`ANTHROPIC_AUTH_TOKEN` > `ANTHROPIC_API_KEY` > `apiKeyHelper` > 订阅 OAuth，混着留容易走错计费渠道或者串号）。
+
+### 方式 A：按量付费的 API Key（`ANTHROPIC_API_KEY`）
+
+适合不想包月、用多少充多少的情况。为了不把 Key 写进任何文件，我们每次用的时候临时喂给它一次：
+
+1. 先确保容器已经通过体检跑起来了（双击 `Start-Claude.cmd` 用 `-SkipEnter` 或直接跑手动第 8 步的 `Start-Sandbox.ps1`）。
+2. 在 Windows 的 PowerShell 窗口里粘贴下面这段回车，它会隐藏输入让你贴 Key：
 
 ```powershell
-git clone https://github.com/<你的GitHub用户名>/claude-code-fixed-ip-sandbox.git
-cd claude-code-fixed-ip-sandbox
-$Root = (Get-Location).Path
+# 如果 docker 已经在系统 PATH 里，直接把路径改成 "docker"
+$docker = "D:\Docker\Docker\resources\bin\docker.exe"
+$k = Read-Host "Paste ANTHROPIC_API_KEY (input hidden)" -AsSecureString
+$plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($k))
+& $docker exec -it -e ANTHROPIC_API_KEY=$plain -e ANTHROPIC_AUTH_TOKEN= -u 10002:10002 -w /workspace cc-claude /usr/local/bin/claude
+$plain = $null
 ```
 
-没有 git 的话直接下载仓库 ZIP 解压到一个纯英文路径的文件夹里，然后 `cd` 进去设置 `$Root`。
+这样 Key 只对这一次打开的 `claude` 生效：不写进镜像、不写进容器配置、不落任何文件，退出黑框就没了。觉得每次输麻烦，可以把这段命令单独存成 `.ps1` 放在**仓库文件夹以外**的地方（千万别存进仓库里又传 GitHub）。
 
-### 第 2 步：填写本地私有参数 `.env`
+### 方式 B：包月订阅 Pro / Max / Ultra（OAuth 登录，大白话版重点提醒）
 
-把模板复制成 `.env` 再编辑（`.env` 已被 `.gitignore` 排除，不会被提交）：
+包月重度用比较划算。在沙箱里运行 `claude` 后输入 `/login`（或者直接跑 `claude auth login`），它会给你一串网址让你去浏览器授权，成功后会保存在容器专属卷 `/home/claude/.claude/.credentials.json` 里（重建容器也不会丢）。
+
+**这里有个巨大的坑，很多沙箱做得挺好的人就是死在这一步：**
+`claude` 打印出来的授权链接，是让你在 **Windows 电脑的浏览器**里打开的。你平时用的中文 Chrome / Edge 默认会：
+- 因为你的 Windows 系统代理是关着的（沙箱脚本专门关掉它防干扰），**直接用你家里的宽带真实 IP 去访问授权页**；
+- 浏览器自带 `Accept-Language: zh-CN`（中文语言），网页还能读到你的电脑时区是中国时间（UTC+8）。
+
+你想想：Claude 在容器里以为你在美国得州用固定 IP，结果一授权登录，浏览器带着中国家庭宽带 IP 和中文环境去登录同一个账号——两边信息一对不上，风控不盯你盯谁？
+
+**正确做法（照做，别偷懒）：**
+专门准备一个**只用来登录 Claude 的干净浏览器**（或者 Chrome 里新建一个干净的独立 Profile），按下面 4 点配好：
+
+1. **语言改成纯英文**：界面语言和 `Accept-Language` 都设成 `en-US`（英语-美国）。
+2. **时区改成代理 IP 所在地区**：默认达拉斯就是美国中部时区（Windows 里叫“美国中部时间” `America/Chicago`），跟你的固定 IP 归属地对上。可以专门建一个改好时区的干净系统环境/浏览器环境，或者用浏览器指纹配置。
+3. **关掉 WebRTC**（不然网页可能绕过代理读到你本机真实公网 IP）。
+4. **让这个浏览器强制走你那个上游固定 IP 代理**：最简单的办法是在里面装个 Proxy SwitchyOmega 之类的代理扩展，代理填你的上游 `IP:端口`（类型选 HTTP），第一次弹窗输你的代理账号密码（尽量不要把密码直接拼进浏览器启动命令行里，同电脑别的软件能看到命令行参数）。配好后先在这个浏览器里访问 `https://api.ipify.org` 确认显示的**正好是 `EXPECTED_EXIT_IP` 那个固定 IP**。
+
+确认这个干净浏览器查出来是固定美国 IP、时区语言也是美国之后，再在这个浏览器里打开 OAuth 链接登录授权，把拿到的验证码粘回沙箱黑框里。登录完可以在沙箱里敲 `claude auth status` 确认一下登录状态。
+
+> 合规提醒：按 Anthropic 官方条款，订阅 OAuth 令牌是给官方 Claude Code / Claude.ai 客户端用的。具体套餐、价格和条款以 Anthropic 官网实时页面为准，付费前自己先看一眼。
+
+---
+
+## 5. 不只装 Claude：Codex、Gemini CLI、Aider 这些也能跑
+
+这个仓库名字里虽然带了 Claude Code，但说白了，**它搭的是一个“带固定 IP 和防直连门锁的 Linux 房间”**。房间里装 Claude 能跑，装别的 AI 命令行工具也一样跑——因为这个笼子管的是“数据包从哪张网出去”，它根本不关心你用的是哪家的模型。
+
+在动手前先记住四条通用规矩：
+
+1. **代理变量已经配好了，但它是 HTTP 代理，不是 SOCKS5。** 业务容器里 `HTTP_PROXY` 和 `HTTPS_PROXY` 都指向 `http://172.31.240.2:18080`。现在主流的 AI CLI（Codex、Gemini CLI、Aider、OpenCode 这类基于 Node、Python 或 Rust 写的工具）一般都认这两个变量。注意**别自己加一句 `ALL_PROXY=socks5://...`**——网关只提供 HTTP 代理，写 socks5 反而连不上。
+2. **先测好网络再输 Key。** 这条对所有 AI 一视同仁。别在代理还没通过体检时就把 OpenAI 或 Gemini 的 Key 塞进去用。
+3. **健康探测地址 `HEALTH_CHECK_URL` 可换可不换。** 脚本和看门狗默认拿 `https://api.anthropic.com/v1/models` 当“探路石”：不带 Key 访问它，返回 `401` 就代表“已经通过你的固定 IP 摸到官方服务器门口了”。你就算只用 Codex 或 Gemini、根本不登 Claude，这个默认探针照样能帮你盯紧专线通不通。如果你更想探测自己服务商的接口，在 `.env` 里加一行 `HEALTH_CHECK_URL=你的接口地址` 就行，但注意**脚本目前认的“网络通”状态码是 `200`、`401`、`429`**，挑不带 Key 访问会返回这几个码之一的地址填；拿不准就保持默认当专线探针，最省心。
+4. **想让看门狗帮你盯着进程，就把程序放进 `cc-claude` 这个容器里跑。** 看门狗拉闸时只负责停名叫 `cc-claude` 的容器。下面两种玩法里，玩法一就能完整吃到这个保护。
+
+### 玩法一（最省心，推荐）：放进现有的 `cc-claude` 容器里跑
+
+容器里默认带了 `bash`、`git`、`curl`、`python3`。有两件事要知道：默认**没装 Node.js / npm**；而且容器根目录是**只读**的，进去不能往系统目录 `apt install` 装软件（能写的只有 `/workspace` 工作目录、自己的配置卷和 `/tmp` 临时目录）。所以我们推荐“绿色解压、就地运行”的办法：
+
+- **单文件 Linux 版程序**：很多 AI CLI 都提供免安装的 Linux x86_64 单文件二进制。在 Windows 上下载 **Linux 版**（别下成 Windows 的 `.exe`！），放进仓库下的 `workspace\` 文件夹（我们实测过 `/workspace` 允许执行程序）。确保沙箱已通过 `Start-Claude.cmd` 体检启动，然后在 PowerShell 里跑：
+
+```powershell
+$docker = "docker"  # 不在 PATH 就写 docker.exe 的完整路径
+# 把 ./my-ai-cli 换成你放进 workspace 的实际文件名
+& $docker exec -it -u 10002:10002 -w /workspace cc-claude ./my-ai-cli
+```
+
+  它跑在 `cc-claude` 里，天然继承现成的英文语言、美国时区和网关代理；一旦网络异常看门狗停掉 `cc-claude`，它也跟着一起停。
+
+- **需要 Node.js / npm 的工具**：不用改系统，直接把官方 Linux 版 Node.js 压缩包（`node-vXX-linux-x64.tar.xz`）在 Windows 上解压好，把里面那整个文件夹里的内容放进 `workspace\node/`（路径对上就行）。然后在容器里直接用它的路径调用，并把 npm 全局目录指到 `/workspace` 下面：
+
+```powershell
+$docker = "docker"
+# 先检查 node 能不能跑（路径名换成你实际的）
+& $docker exec -it -u 10002:10002 -w /workspace cc-claude /workspace/node/bin/node --version
+# 进入容器交互终端后再执行下面这几行，把 node 和 npm 加进当前会话（全局目录放可写目录）：
+# export PATH=/workspace/node/bin:/workspace/.npm-global/bin:$PATH
+# npm config set prefix /workspace/.npm-global
+# npm install -g 你要装的工具包名
+```
+
+### 玩法二：单独给别的 AI 开一个“隔壁房间”（接在同一张内网上）
+
+如果你不想动 `cc-claude`，也可以自己起一个兄弟容器。我们实测业务内网在 Docker 里的完整名字固定是 `claude-sandbox_cc_internal`（只要沙箱成功跑过一次 `Start-Claude.cmd` 这个内网就已经存在了）：
+
+```powershell
+$docker = "docker"  # 换成你 docker.exe 的实际路径
+& $docker run -it --rm --name other-ai-box --network claude-sandbox_cc_internal `
+  -e HTTP_PROXY=http://172.31.240.2:18080 -e HTTPS_PROXY=http://172.31.240.2:18080 `
+  -e http_proxy=http://172.31.240.2:18080 -e https_proxy=http://172.31.240.2:18080 `
+  -e NO_PROXY="" -e no_proxy="" `
+  -e LANG=en_US.UTF-8 -e LC_ALL=en_US.UTF-8 -e TZ=America/Chicago `
+  --read-only --tmpfs /tmp:rw,size=256m --cap-drop ALL `
+  <你的镜像名> bash
+```
+
+用玩法二，有三句实在话得跟你说清楚：
+
+- 只要它接在 `claude-sandbox_cc_internal`（内网本身没有默认网关）且代理变量指向网关、你自己别乱改网络配置，**防直连外网、必须走固定 IP 网关这两道网络底线照样有效**。
+- 但是**看门狗只盯着名叫 `cc-claude` 的容器**：触发拉闸时它会停 `cc-claude` 并写隔离锁，**不会主动 `docker stop` 你这个 `other-ai-box`**。虽然内网没网关、网关又锁死了上游 IP（专线一断一样出不去），但少了“立刻把进程也停掉”这层主动保护。介意这一点就老老实实选玩法一。
+- 命令里带了 `--rm`，容器一退出就会自动删掉，没挂载出来的临时文件会跟着没。想存代码或配置，自己加一个 `-v` 参数把 `workspace` 下的文件夹挂进去，别把密钥随手落在临时容器里。
+
+---
+
+## 6. 被拉闸了（出现隔离锁）怎么办？电脑重启了怎么办？
+
+### 6.1 看到 `QUARANTINE.lock`，记住三句话：别慌、别手删锁、先查网
+
+看门狗拉闸一般是因为：隧道掉了、出口 IP 变了、或者连续两次连不上健康探测接口。它停下来是为了保护号。
+
+1. **看一眼原因**：去 `logs` 文件夹里找最新的 `watchdog-年月日.log` 文本文件，用记事本打开看最后几行：
+   - 写 `Underlay lost` → 隧道网卡掉了或者路由没走隧道；
+   - 写 `Exit IP mismatch` → 查出来的出口 IP 不对（代理那边出问题了或换 IP 了）；
+   - 写 `Upstream/proxy unreachable` → 连续两次访问健康探测接口失败（上游代理卡了或不通）。
+2. **把隧道重新连好**：在隧道客户端点“断开”，等几秒，再点“连接”（保持 TUN 模式、美国节点）。
+3. **直接再双击一次 `Start-Claude.cmd` 就行**。它会看到锁，自动走恢复验证：先确认隧道网卡和路由没问题，再拉起网关实测出口 IP 一字不差，确认干净了才删掉锁、跑全套体检、启动 Claude。如果网还是坏的，它会拒绝开锁。
+
+手动敲命令恢复也行（在仓库文件夹里打开 PowerShell）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Recover-Sandbox.ps1"
+```
+
+### 6.2 电脑重启之后会发生什么？
+
+- 两个容器设的都是 `restart: "no"`，**重启电脑后它们不会自己偷偷启动**。
+- 看门狗计划任务会随开机自动启动。没锁也没业务在跑时，它就安静待机；如果重启前留了锁没清，它会守着锁保证 Claude 起不来。
+- 重启后照平时的顺序来就行：开隧道客户端（连好美国节点、开 TUN）→ **双击 `Start-Claude.cmd`**（它会自动帮你拉起 Docker Desktop 并验收启动）。
+
+### 6.3 想知道看门狗是不是真管用？可以自己做个小测试（建议在还没登录账号前做）
+
+1. **测试“锁没解开就不准起”**：手动建一个空的 `QUARANTINE.lock` 放在仓库根目录，然后试着启动容器 `docker start cc-claude`。大概 5 秒内看门狗就会把它停掉。测完双击 `Start-Claude.cmd` 自动恢复。
+2. **测试“隧道一断就拉闸”**：在隧道客户端界面点“断开”。大约 10~20 秒内，业务容器就会被自动停掉并生成锁。重新连上隧道后双击 `Start-Claude.cmd` 恢复。
+3. **测试“网关抖一下也会拦”**（**千万别在登录了账号、正在跑重要任务时做**）：运行 `docker restart cc-netgw`。网关重启期间如果探测连续失败（超出看门狗的复核次数），看门狗会停掉 `cc-claude` 并上锁。这也是为什么平时 Claude 正在干活时，你别手痒去重启网关容器。
+
+---
+
+## 7. 想不用一键脚本，手动一步步敲命令？看这里
+
+一键脚本（`OneClick-Setup.ps1` / `OneClick-Start.ps1`）本质上就是在按顺序调用下面这些现成脚本，而且执行的是同一套硬门检查。你想完全掌握每一步，照着下面来就行。**下面所有命令都在仓库根目录打开 PowerShell 运行**（`powershell` 指的就是 Windows 自带的 `powershell.exe`，也就是 PowerShell 5.1）。
+
+### 第 1 步：建 `.env` 填参数
 
 ```powershell
 Copy-Item .env.example .env
 notepad .env
 ```
 
-内容示例（`203.0.113.10` 是国际互联网编号局专门留作**文档示例**的保留 IP，不是真实代理，必须换成你自己的）：
+把内容改成你自己的（`203.0.113.10` 是国际机构专门留给文档举例的假 IP，**必须换掉**）：
 
 ```ini
 UPSTREAM_PROXY_IP=203.0.113.10
 UPSTREAM_PROXY_PORT=48112
 EXPECTED_EXIT_IP=203.0.113.10
-UNDERLAY_ADAPTER_NAME=YourTunnelAdapter
+UNDERLAY_ADAPTER_NAME=YourTunnelName
 DOCKER_EXE=D:/Docker/Docker/resources/bin/docker.exe
 ```
 
-逐项解释：
+每个字段啥意思：
 
-| 字段 | 作用与怎么填 |
-| --- | --- |
-| `UPSTREAM_PROXY_IP` | 上游独享代理的 IPv4。会作为环境变量传给网关容器：`gateway_entry.sh` 据此写 iptables 放行规则，`gateway_proxy.py` 也只连这个 IP |
-| `UPSTREAM_PROXY_PORT` | 上游代理端口，默认 `48112` |
-| `EXPECTED_EXIT_IP` | 验收和看门狗期望看到的出口 IP。独享静态代理一般就等于 `UPSTREAM_PROXY_IP`；万一服务商入口 IP 和出口 IP 不同，这里填实际查到的出口 IP |
-| `UNDERLAY_ADAPTER_NAME` | Windows 里底层隧道 TUN 网卡的准确名字，用 `Get-NetAdapter` 查（名字可以是中文，写在 `.env` 里没问题）。如果不用隧道、直接走有线网卡，就填 `以太网` 或 `Ethernet`（注意普通物理网卡只检查路由归属，不检查链路加密） |
-| `DOCKER_EXE` | `docker.exe` 完整路径。Docker 装 D 盘时通常在 `D:/Docker/Docker/resources/bin/docker.exe`；已在 PATH 里就写 `docker` |
+- `UPSTREAM_PROXY_IP`：你的独享上游代理 IPv4 地址。会传给网关容器写防火墙放行规则。
+- `UPSTREAM_PROXY_PORT`：上游代理端口，默认 `48112`。
+- `EXPECTED_EXIT_IP`：你希望网站看到的出口 IP。独享固定 IP 直接跟上面填一样；个别服务商入口和出口 IP 不一样时填实际出口 IP。
+- `UNDERLAY_ADAPTER_NAME`：Windows 里隧道 TUN 网卡的名字。打开 PowerShell 跑 `Get-NetAdapter` 就能看到准确名字（中文名字也可以写这里，脚本会按 UTF-8 读，不会乱码）。
+- `HEALTH_CHECK_URL`（可选，不写就用默认）：看门狗和验收脚本用来测专线通不通的网址，默认 `https://api.anthropic.com/v1/models`（返回 `401` 就算通）。不用 Claude 的人也可以照常用默认探针。
+- `DOCKER_EXE`：`docker.exe` 的路径。Docker 默认装在 C 盘就写 `C:/Program Files/Docker/Docker/resources/bin/docker.exe`；已经在系统 PATH 里、终端敲 `docker` 能用的话写 `docker` 就行。
 
-### 第 3 步：存放代理账号密码并锁 NTFS 权限
+### 第 2 步：把代理账号密码存成文件并锁权限
 
-新建 `secrets\nm_auth.txt`，内容**只有一行** `用户名:密码`（英文冒号，不要引号，不要多余空格换行），并设置只有当前用户和 SYSTEM 能读：
+在 PowerShell 里执行（把引号里的换成真实值，注意中间是英文冒号 `:`，不要带引号）：
 
 ```powershell
+$Root = (Get-Location).Path
 [System.IO.File]::WriteAllText("$Root\secrets\nm_auth.txt", "你的用户名:你的密码", (New-Object System.Text.UTF8Encoding($false)))
-
 icacls "$Root\secrets\nm_auth.txt" /inheritance:r
 icacls "$Root\secrets\nm_auth.txt" /grant:r "$env:USERNAME:F" "SYSTEM:F"
 ```
 
-可以随时用 `git status --ignored` 检查：确认 `.env` 和 `secrets/nm_auth.txt` 出现在 `Ignored files` 列表里，而不是待提交文件。
+不放心的话可以敲 `git status --ignored` 看一眼：`.env` 和 `secrets/nm_auth.txt` 应该在 `Ignored files`（已忽略文件）里面。
 
-### 第 4 步：连好底层隧道，保持 Windows 系统代理关闭
+### 第 3 步：连上隧道，确认 Windows 系统代理是关的
 
-1. 打开你的隧道客户端，连上美国节点，开启 **TUN 模式**。
-2. 确保 Windows 用户级 HTTP 系统代理关闭（注册表 `ProxyEnable = 0`）。后面的启动脚本每次都会自动把它设回 `0`（因为有些隧道客户端一连上会偷偷打开系统代理，若你自己重连隧道，最好再确认一下）。
-3. 手动核对网卡状态和路由（PowerShell）：
+1. 隧道客户端连上美国节点，打开 **TUN 模式**。
+2. Windows 的“手动设置代理”（系统 HTTP 代理）保持**关闭**。因为有些隧道客户端一连上就帮你把系统代理开了，每次跑启动脚本我们都会自动把它设回 `ProxyEnable = 0`（防沙箱流量乱走系统代理绕弯子）。
+3. 在 PowerShell 里核对路由（这几行不改任何设置，只查看）：
 
 ```powershell
 Get-Content .env | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($matches[1])" -Value $matches[2] } }
-
 Get-NetAdapter -Name $env:UNDERLAY_ADAPTER_NAME
 Find-NetRoute -RemoteIPAddress $env:UPSTREAM_PROXY_IP | Where-Object { $_.PSObject.Properties['NextHop'] } | Select-Object -First 1 InterfaceAlias, NextHop
 ```
 
-要求：网卡 `Status = Up`，且查到的 `InterfaceAlias` **正好等于** `UNDERLAY_ADAPTER_NAME`。
+要求：网卡 `Status` 是 `Up`，下面查出来的 `InterfaceAlias` 跟你的隧道网卡名一样。
 
-> **实测踩过的坑（重要）**：有些 TUN 客户端，如果你用 `Disable-NetAdapter` 再 `Enable-NetAdapter` 去重启它的虚拟网卡，GUI 界面虽然还显示“已连接”，但底层默认路由（例如下一跳 `198.18.0.x`）**不会恢复**。这时不要反复禁网卡，直接在客户端窗口里点“断开”→ 等几秒 → 再点“连接”，路由就回来了。
+> **实测踩过的坑**：有些 TUN 软件，如果你用 `Disable-NetAdapter` / `Enable-NetAdapter` 去禁用再启用它的虚拟网卡，虽然软件界面还显示“已连接”，但底层默认路由（比如 `198.18.0.x` 那段）就丢了！遇到这种情况别反复禁网卡，直接在客户端窗口里点“断开”→ 等几秒 → 点“连接”就好了。
 
-### 第 5 步：下载 Claude Code 官方原版二进制并校验哈希
+### 第 4 步：下载 Claude 官方原版二进制并核对哈希
 
-不从镜像市场乱拉第三方打包镜像，而是从 Claude 官方发布源 `https://downloads.claude.ai/claude-code-releases` 下载 `linux-x64` 原生二进制，按官方 `manifest.json` 核对 **SHA-256 和精确字节数**：
+我们不从第三方镜像市场拉来路不明的打包镜像，直接从 Claude 官方发布源 `https://downloads.claude.ai/claude-code-releases` 拿 `linux-x64` 原版二进制，按官方清单核对 SHA-256 和文件大小（脚本用纯 .NET 计算哈希，不依赖 PowerShell 模块，PS 5.1 和 PS 7 混着调用也不会报错）：
 
 ```powershell
-# 方式 A：宿主机经隧道/直连能顺畅访问官方下载站时
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Fetch-ClaudeBinary.ps1"
+# 方式 A：宿主机挂着隧道能顺畅访问官方下载站时（一键脚本默认就是走这条）
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Fetch-ClaudeBinary.ps1"
 
-# 方式 B：需要通过你的上游 HTTP 代理下载时（运行时会弹窗让你输代理账号密码，不写进命令行）
+# 方式 B：下载慢/连不上，需要直接通过上游 HTTP 代理下载时（会弹窗让你输代理账号密码，不写进命令行）
 $cred = Get-Credential
 $ip = ((Get-Content .env | Where-Object { $_ -like 'UPSTREAM_PROXY_IP=*' }) -replace 'UPSTREAM_PROXY_IP=','')
 $port = ((Get-Content .env | Where-Object { $_ -like 'UPSTREAM_PROXY_PORT=*' }) -replace 'UPSTREAM_PROXY_PORT=','')
-& "$Root\scripts\Fetch-ClaudeBinary.ps1" -ProxyUrl "http://$ip`:$port" -ProxyCredential $cred
+& ".\scripts\Fetch-ClaudeBinary.ps1" -ProxyUrl "http://$ip`:$port" -ProxyCredential $cred
 ```
 
-成功后 `build\` 下会多出 `claude-linux-x64`（约 326 MB，不进 Git）、`VERSION`、`manifest.json`。以后想只校验现有文件不重新下载，加 `-VerifyOnly`：
+下载完 `build\` 下会有 `claude-linux-x64`、`VERSION`、`manifest.json`（这几个也被 `.gitignore` 忽略）。以后只想校验文件没坏不重下，加 `-VerifyOnly`。
+
+### 第 5 步：构建两个 Docker 镜像
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Fetch-ClaudeBinary.ps1" -VerifyOnly
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Build-Sandbox.ps1"
 ```
 
-### 第 6 步：构建两个 Docker 镜像
+它会自动帮你处理这些细节：
+- 把 `gateway_entry.sh` 转成 Linux 认识的 LF 换行（Windows 换行符会让 Linux 报 `bad interpreter`）。
+- 构建时临时生成 `build\proxy.env` 给 `apt-get` 走代理下载软件包，通过 BuildKit `--secret` 挂载，用完**不管成败都立刻删掉**。
+- 反过来扫两个镜像的历史层和默认环境变量，确认密码字符串零残留。
+- 在**完全断网**（`--network none`）的临时容器里试跑 `claude --version` 和 `id`，确认二进制正常且运行用户是 `uid=10002(claude)`。
+
+> 构建时如果卡在 `apt-get` 超时：跨境小包下载量大了偶尔会抽风。确认隧道全程连着，重新跑一遍上面这条命令就行，Docker 有缓存，前面已经成功的层不会重下。Dockerfile 里我们已经加了重试 5 次和限速参数。
+
+### 第 6 步：安装看门狗（要用管理员 PowerShell 跑一次）
+
+右键开始菜单 → 用管理员身份打开 PowerShell，执行：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Build-Sandbox.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "D:\claude-sandbox\scripts\Install-Watchdog.ps1"
 ```
 
-脚本自动完成的事：
+这只会注册一次：开机自启、SYSTEM 权限、固定调用系统 `powershell.exe`（以后换运行环境也不怕找不到程序）。
 
-1. 把 `gateway_entry.sh` 统一转成 Linux 的 LF 换行（即使 Windows git 开了 `autocrlf` 也不会出 `bad interpreter`）。
-2. 临时生成 `build\proxy.env`（含上游代理用户名密码和 `IP:端口`），只通过 BuildKit `--secret id=proxy_env` 在容器内 `apt-get` 安装软件包时挂载使用。
-3. 无论构建成功还是失败，`finally` 都会**立刻删除** `build\proxy.env`。
-4. 检查两个镜像的 `docker history --no-trunc` 和 `Config.Env`，确认密码字符串**一次都没出现**，有残留直接报错终止。
-5. 在 `--network none`（完全无网）的临时容器里跑 `claude --version` 和 `id`，验证二进制能跑且默认用户是 `uid=10002(claude)`，报告写入 `logs\build-verification.json`。
-
-> 如果 `apt-get` 阶段因为跨境小包慢导致超时：Dockerfile 里已经加了重试 5 次、关闭管线并发、限速等保守参数（所有 apt 流量也强制只走代理、绝不回退直连），重新执行一次 `Build-Sandbox.ps1` 即可。
-
-### 第 7 步：安装外部看门狗计划任务
-
-在**管理员** PowerShell 窗口执行一次：
+### 第 7 步：启动沙箱并跑完整匿名验收
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Install-Watchdog.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Start-Sandbox.ps1"
 ```
 
-效果：
+它做的事跟一键启动完全一样：先查锁和隧道路由，再单独起网关验出口 IP（最多等 15×2 秒），IP 不对直接停网关绝不碰业务容器；网关过了才拉起 `cc-claude` 跑全套验收（直连必须失败、IP 精确匹配、探测接口状态码是 `200`/`401`/`429`（`401` 表示还没登录但网络通了官方）、权限和挂载检查、英文环境和时区检查）。全部通过结果会写进 `logs\acceptance-latest.json`。
 
-- 注册名为 `ClaudeSandboxWatchdog` 的 Windows 计划任务，`SYSTEM` 账户、开机自启（`AtStartup`）。
-- 执行程序固定为 Windows 自带的 `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`，不依赖任何第三方运行时路径，换机器或升级软件也不怕路径失效。
-- 安装脚本会先停掉同名旧任务（如果有），重新注册后立刻启动它。
-
-### 第 8 步：启动沙箱并执行完整匿名验收
+### 第 8 步：进入容器开始使用
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Start-Sandbox.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Enter-Claude.ps1"
 ```
 
-**启动前硬门（任一不满足直接拒绝，绝不连任何容器）：**
-
-- 存在 `QUARANTINE.lock` → 拒绝启动，提示先排查再走恢复流程。
-- 底层隧道网卡不是 `Up`，或者到 `UPSTREAM_PROXY_IP` 的路由不走这块网卡 → 抛错拒绝启动。
-
-**启动顺序与验收：**
-
-1. 先只启动网关 `cc-netgw`，从宿主机通过网关本地代理 `http://172.31.240.2:18080` 查询 `api.ipify.org`（最多等 15×2 秒）。查到的 IP **精确等于** `EXPECTED_EXIT_IP` 才继续；不对就停掉网关并抛错，**业务容器绝不启动**。
-2. 网关验证通过后启动 `cc-claude`，做全套匿名验收：
-   - 去掉代理变量直连 `http://1.1.1.1` **必须失败**（能通说明封网漏了，立刻判失败并隔离）；
-   - 业务容器里通过代理查出口 IP 必须等于 `EXPECTED_EXIT_IP`；
-   - 业务容器里请求 `https://api.anthropic.com/v1/models` 状态码必须是 `200`/`401`/`429`（没填 Key 时返回 **`401` 是正常的**，代表网络通到了 Anthropic 官方）；
-   - 检查非特权容器、非 host 网络、只挂 1 个内部网络、只读根文件系统、没挂 `docker.sock`、业务环境变量里**没有上游端口和代理认证头**；
-   - 检查 `LANG=en_US.UTF-8`、`LC_ALL=en_US.UTF-8`、`/etc/timezone` 为 `America/Chicago`。
-3. 全部通过把结果写进 `logs\acceptance-latest.json`，并确保看门狗计划任务在运行。任何一项失败都会自动停掉 `cc-claude` 并写入 `QUARANTINE.lock`。
-
-### 第 9 步：进入沙箱开始使用（先匿名试用）
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Enter-Claude.ps1"
-```
-
-请在真实的 Windows 终端（Windows Terminal / PowerShell 窗口）里运行这一条，因为它用了 `docker exec -it` 分配交互式终端。
-
-- 容器内工作目录是 `/workspace`，对应 Windows 上的 `<仓库目录>\workspace\` 文件夹。你放进去的项目文件、Claude 改出来的代码都在这个目录里，方便直接用编辑器查看。
-- Claude 的配置目录 `/home/claude/.claude` 放在 Docker 命名卷 `cc-claude-config` 中，重建容器不会丢配置。
-- 已关闭 Claude 自动更新（`DISABLE_AUTOUPDATER=1`），防止它在后台偷偷换掉你校验过哈希的二进制。
-
-此时还没注入任何付费身份，`claude` 可以启动查看帮助和界面，但调用模型需要先做第 6 节的认证注入。
-
-### 日常停止与启动
-
-```powershell
-# 停止两个容器（保留 workspace 和 claude 配置卷）：
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Stop-Sandbox.ps1"
-
-# 确认隧道客户端连上后，重新走硬门验收启动：
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Start-Sandbox.ps1"
-```
+这条要在真正的 PowerShell 窗口或 Windows Terminal 里跑（内部用了 `docker exec -it`）。进去之后：
+- 当前目录 `/workspace` 对应 Windows 上的 `<仓库目录>\workspace\` 文件夹。要处理什么项目代码，提前拷进这个 `workspace` 文件夹里最方便。
+- Claude 的配置存在 Docker 卷 `cc-claude-config`（`/home/claude/.claude`），重建容器不丢。
+- 自动更新已经关了（`DISABLE_AUTOUPDATER=1`），保证里面永远是那个你亲手核对过哈希的官方原版二进制。想升级版本时手动重跑 `Fetch-ClaudeBinary.ps1` 和 `Build-Sandbox.ps1` 就行。
 
 ---
 
-## 5. 手动抽查命令（眼见为实）
+## 8. 想自己抽查验证？这几条命令眼见为实
 
 ```powershell
-$docker = "D:\Docker\Docker\resources\bin\docker.exe"   # 若 docker 在 PATH 里直接写 "docker"
+# 把路径换成你 docker.exe 的真实路径；在 PATH 里就直接 $docker = "docker"
+$docker = "D:\Docker\Docker\resources\bin\docker.exe"
 
-# 1. 业务容器出口 IP（必须显示你的独享固定 IP）：
+# 1. 看业务容器出口 IP（必须是你独享的那个固定 IP）：
 & $docker exec cc-claude curl -sS https://api.ipify.org
 
-# 2. 业务容器路由表（Destination 列不应有 00000000 默认网关）：
+# 2. 看业务容器路由表（里面不应该有默认网关 00000000 出去）：
 & $docker exec cc-claude cat /proc/net/route
 
-# 3. 不走代理直连外网必须失败（预期报错超时或无法连接）：
+# 3. 测试不走代理直连外网（预期超时或失败，能通才说明出事了）：
 & $docker exec cc-claude sh -c 'env -u HTTP_PROXY -u HTTPS_PROXY -u http_proxy -u https_proxy curl -v --max-time 5 http://1.1.1.1'
 
-# 4. 查看网关自己的出站防火墙规则（非回环只允许上游 IP:端口）：
+# 4. 看网关自己的出站防火墙规则（非回环只放行上游 IP:端口）：
 & $docker exec cc-netgw iptables -S OUTPUT
 
-# 5. 查看网关代理进程运行身份（Python 进程 UID 应为 10001 而非 root）：
+# 5. 看网关代理进程身份（Python 进程 UID 是 10001 普通用户，不是 root）：
 & $docker top cc-netgw
 
-# 6. 查看业务容器纯美式环境、时区和 12 小时制时间：
+# 6. 看容器里的英文环境、美国时区和 12 小时制时间：
 & $docker exec cc-claude sh -c 'hostname; locale; date; ls -l /etc/localtime'
 
-# 7. 查看业务容器全部环境变量（确认没有上游密码和真实上游 IP）：
+# 7. 看业务容器全部环境变量（里面不应该有上游密码，也没有上游真实端口）：
 & $docker exec cc-claude env
 ```
 
 ---
 
-## 6. 注入 Claude 付费认证（强烈建议：所有封网测试全过后再做）
+## 9. 小白常见问题（FAQ）
 
-仓库和镜像默认**完全不带账号身份**。认证方式二选一，不要混用：Anthropic 官方优先级是 `ANTHROPIC_AUTH_TOKEN` > `ANTHROPIC_API_KEY` > `apiKeyHelper` > 订阅 OAuth，环境变量混留会导致走错计费渠道或身份。
+**问：我不开底层隧道，直接让网关连上游固定 IP 行不行？**
+看网络情况。如果你的宽带直连上游代理端口稳定、不掉线、大包不重置，可以在 `.env` 里把 `UNDERLAY_ADAPTER_NAME` 填成你物理网卡的名字（比如 `以太网` 或 `Ethernet`），脚本会照样检查去上游 IP 的路确实走那块物理网卡。但要注意：**填物理网卡时脚本只查路由归属，查不了链路有没有加密**；一旦直连不稳出现卡断重连，还是建议套 TUN 隧道。
 
-### 方案 A：API Key 按量付费（`ANTHROPIC_API_KEY`，Console 充值）
+**问：为什么每次启动后，Windows 的“系统代理”开关都被关掉了？**
+故意的。沙箱里的流量在容器内部已经配好了走网关 `172.31.240.2:18080`，Windows 系统代理只影响宿主机程序。有些隧道软件一连上就自动改系统代理，可能把本机其他程序的流量也绕进去，让去上游 IP 的路由判断变乱。所以脚本每次都会把 `ProxyEnable` 设回 `0`。
 
-适合不想买包月订阅、用多少算多少的情况。为了**不把 Key 写进任何会进 Git 的文件**，启动容器后可以在交互时临时注入单次会话：
+**问：我能自己改 `.ps1` 脚本里面的文字（比如改成中文提示）吗？**
+别往 `.ps1` 文件里直接写中文。Windows 自带的 PowerShell 5.1 如果读到没有 BOM 的 UTF-8 中文脚本，会按本地编码误读成乱码甚至语法报错。所以所有脚本都保持纯英文 ASCII，中文说明只放在 README 里；中文路径、中文隧道网卡名统一写进 `.env`（`.env` 是明确按 UTF-8 读的，放中文完全没问题）。
 
-```powershell
-$k = Read-Host "粘贴你的 ANTHROPIC_API_KEY（输入不显示）" -AsSecureString
-$plain = [Runtime.InteropServices.Marshal]::PtrToStringBSTR([Runtime.InteropServices.Marshal]::SecureStringToBSTR($k))
-& D:\Docker\Docker\resources\bin\docker.exe exec -it -e ANTHROPIC_API_KEY=$plain -e ANTHROPIC_AUTH_TOKEN= -u 10002:10002 -w /workspace cc-claude /usr/local/bin/claude
-$plain = $null
+**问：看门狗一直跑着费不费电脑资源？**
+几乎不费。它就是个每 10 秒醒来查一下状态的小循环，平常每 5~10 秒睡一次觉，内存占用几 MB 级别，不影响你打游戏或干活。
+
+**问：GitHub 上不是有官方防火墙脚本和现成的沙箱方案吗，为啥还要自己搞这个？**
+我们动手前专门查过并对比过这三个主流方案，确实都不太贴合“固定一个独享静态 IP + 掉线绝不直连 + 初始不带账号身份”这几个要求：
+- **Claude Code 官方 `.devcontainer/init-firewall.sh`**（[anthropics/claude-code](https://github.com/anthropics/claude-code)）：它在**同一个容器里**自己装 `iptables` 白名单，要给容器开 `NET_ADMIN` 网络管理权限，并且是**直接连目标网站 IP** 出去，不走你的上游用户名密码代理。对我们来说，直连出去要么是家庭宽带 IP，要么是隧道节点 IP，唯独不是我们要固定住的独享 IP；而且容器自己有权限改防火墙，不如交给隔壁独立网关锁死来得放心。
+- **官方 `sandbox-runtime`（`srt-proxy`）**（[anthropics/sandbox-runtime](https://github.com/anthropics/sandbox-runtime)）：它的上游父代理配置只支持 `Bearer` 令牌认证，不支持国内静态 ISP 代理普遍用的 `Basic` 账号密码认证；还要装 Node 22.12+ 或 Bun 1.4.4+ 环境。我们直接用 HTTP `CONNECT` 透明转发，不解密 TLS 流量，网关上自己注入 Basic 密码。
+- **社区 Squid 双容器方案**（比如 [MyKEms/claude-code-sandbox](https://github.com/MyKEms/claude-code-sandbox)）：思路跟我们最像，但它的 Squid 默认直连目标网站 IP（没强制全走上游固定父代理），网关自身也没有“只准去这一个上游 IP:端口”的 iptables 铁律，而且有的配置会把宿主机的 SSH 密钥、本机 `~/.claude` 或 `ANTHROPIC_API_KEY` 挂进去。
+另外我们借鉴了 Squid 长连接的做法：把网关代理的空闲超时设到了 **3600 秒（1 小时）**。这样模型长时间思考、或者跑一个几分钟不出字的命令时，连接不会因为 2 分钟没数据而被半路掐掉。
+
+---
+
+## 10. 文件目录说明
+
+```text
+.
+├── OneClick-Setup.cmd           # 【双击 1】首次安装引导（调 scripts/OneClick-Setup.ps1）
+├── Start-Claude.cmd             # 【双击 2】一键体检启动并进入 Claude（调 scripts/OneClick-Start.ps1）
+├── Stop-Claude.cmd              # 【双击 3】一键停止两个容器
+├── .env.example                 # 参数配置模板（复制成 .env 填你自己的值）
+├── .gitattributes               # 强制 *.sh/*.py 用 LF、*.ps1/*.cmd 用 CRLF，防止 Windows 换行坑
+├── .gitignore                   # 忽略 .env、.env.bak*、真实密码文件、二进制、锁文件、日志、workspace
+├── compose.yaml                 # 双容器配置：内网隔离、非 root 运行、只读文件系统、美式时区语言
+├── build/
+│   ├── Dockerfile.claude        # 业务镜像：Debian slim + en_US.UTF-8 + America/Chicago + 官方二进制
+│   ├── Dockerfile.gateway       # 网关镜像：Python3 + iptables + curl + CA 证书
+│   ├── gateway_entry.sh         # 启动时按 .env 配 iptables 出站白名单，再启动代理
+│   ├── gateway_proxy.py         # 降权到 uid 10001 的 HTTP CONNECT 代理，只连上游 IP 并注入 Basic 认证
+│   └── settings.json            # 预置 Claude 设置：关闭自动更新
+├── scripts/
+│   ├── Common.ps1               # 公共函数：按 UTF-8 读 .env；自动拉起并等待 Docker Desktop 就绪
+│   ├── OneClick-Setup.ps1       # 一键安装引导主逻辑（已有配置默认不覆盖，重配先备份）
+│   ├── OneClick-Start.ps1       # 一键启动主逻辑（通不过检查绝不打开 Claude；可选 -SkipEnter 只启动不进窗口）
+│   ├── Fetch-ClaudeBinary.ps1   # 下载官方二进制和清单，纯 .NET 核对 SHA-256 与字节数
+│   ├── Build-Sandbox.ps1        # 构建镜像 + 镜像层密码残留扫描 + 断网自检
+│   ├── Start-Sandbox.ps1        # 底层硬门验收启动脚本（所有启动都绕不开它）
+│   ├── Stop-Sandbox.ps1         # 停止两个容器（保留 workspace 和配置卷）
+│   ├── Enter-Claude.ps1         # 进入运行中的容器跑交互式 claude
+│   ├── Watchdog.ps1             # 宿主机看门狗主循环（隧道、出口 IP 防误杀复核、健康接口三重巡检）
+│   ├── Install-Watchdog.ps1     # 注册 SYSTEM 开机自启计划任务
+│   └── Recover-Sandbox.ps1      # 验证隧道和出口 IP 都干净后才清锁并重新验收启动
+└── secrets/
+    └── nm_auth.example.txt      # 凭据文件格式示例（单行 username:password）
 ```
 
-这样 `-e` 只对这一次 `claude` 进程生效，不写进容器 `Config.Env`、不写进镜像层、也不落盘到仓库文件。退出后想长期免输，可以把启动命令保存成**仓库目录之外**的私人 `.ps1` 脚本。
+## 11. 丑话说在前面（几句真心提醒）
 
-### 方案 B：Pro / Max / Ultra 订阅 OAuth（`claude auth login`）
-
-订阅制包月更适合长时间重度跑 Claude Code。在容器里运行 `claude` 后输入 `/login`（或执行 `claude auth login`）会走 OAuth 授权流程，成功后凭据保存在命名卷 `/home/claude/.claude/.credentials.json`（权限 `0600`）。
-
-**重要浏览器卫生提醒（不然前面沙箱做得再干净也会在登录这一步破功）：**
-
-OAuth 会打印一个网址让你在 **Windows 宿主机浏览器**里打开授权。你平时的默认中文浏览器：
-
-- 直接走你的家庭宽带公网 IP 访问授权页（因为脚本强制关了 Windows 系统代理）；
-- 会带上中文 `Accept-Language`（如 `zh-CN`）和你电脑的真实系统时区（中国 UTC+8）。
-
-这和沙箱里的达拉斯时区 + 美国固定 IP 完全对不上。正确做法是专门准备一个**干净的独立浏览器配置（独立 Profile 或独立干净浏览器）**：
-
-1. 语言设为纯英文 `en-US`（浏览器 Accept-Language 也设为 `en-US`）。
-2. 时区改成与上游 IP 归属地一致（达拉斯对应 `America/Chicago` / UTC-6 或夏令时 UTC-5，可用浏览器启动环境变量或指纹配置修改）。
-3. 关闭 WebRTC（防止浏览器绕过代理泄露本机真实公网 IP）。
-4. 该浏览器访问流量**强制走同一个上游固定 IP 代理**（可用浏览器代理扩展指向 `http://<上游IP>:<端口>` 并在弹窗里输代理账号密码；尽量不要把密码写在浏览器命令行参数里，本机进程列表能看到命令行）。
-5. 在这个干净浏览器里打开 OAuth 授权链接、登录授权，把返回的验证码粘回沙箱里的 `claude`。
-6. 授权完成后在沙箱里跑 `claude auth status` 确认登录状态，并确认容器环境里没有残留 `ANTHROPIC_API_KEY`。
-
-合规提示：Anthropic 官方条款规定订阅 OAuth 令牌仅限官方 Claude Code / Claude.ai 客户端使用。价格与套餐权益以 Anthropic 官网结算页实时信息为准，先了解清楚再付费。
-
----
-
-## 7. 看门狗、隔离锁、故障恢复与重启后的行为
-
-### 看门狗什么时候会“拉闸”
-
-只要 `cc-claude` 处于运行状态，看门狗大约每 10 秒一轮检查（出口 IP 隔一轮查一次）：
-
-1. `UNDERLAY_ADAPTER_NAME` 网卡处于 `Up`，且到上游代理 IP 的路由走该网卡。
-2. 经网关本地代理查 `api.ipify.org` 返回的出口 IP **精确等于** `EXPECTED_EXIT_IP`。
-3. 经网关本地代理请求 Anthropic `/v1/models` 返回 `200`/`401`/`429`（第一次失败隔 4 秒再试一次，连续两次失败才判链路异常，减少偶发抖动误杀）。
-
-一旦触发隔离，看门狗会：
-
-- 在仓库根目录写入 `QUARANTINE.lock`（里面有精确时间戳和英文原因），并在 `logs\watchdog-YYYYMMDD.log` 记日志；
-- 执行 `docker stop --time 5 cc-claude` 停掉业务容器（**网关保留运行以便后续诊断**，业务彻底断开网络）；
-- **持续守锁**：只要锁文件还在，你哪怕手动 `docker start cc-claude`，看门狗也会在约 5 秒内把它再次停掉；
-- **绝不自动解锁复活**：就算隧道自己恢复了、网络又通了，锁依然存在。这是故意的——防止网络抖动时 Claude 在“半通不通”的状态下悄悄用错误出口继续跑任务。
-
-### 电脑重启后会发生什么
-
-- 两个容器都设了 `restart: "no"`，重启 Windows 后**不会自动启动容器**。
-- 看门狗计划任务设了开机自启，会随系统启动。此时锁不存在且业务没在跑，它就安静待命；如果重启前有锁没清，它会确保 `cc-claude` 保持停止状态。
-- 重启后的正确开机顺序：先开 Docker Desktop 等引擎就绪 → 连上隧道客户端（确认美国节点 + TUN 正常） → 跑 `Start-Sandbox.ps1`（它会重新检查路由和出口 IP 再拉起业务）。
-
-### 网络恢复后如何正式解除隔离
-
-先打开最新的 `logs\watchdog-YYYYMMDD.log` 看一眼触发原因（比如 `Underlay lost` 说明是隧道掉线，`Exit IP mismatch` 说明代理或出口变了）。确认隧道已重新连好、链路正常后执行：
-
-```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File "$Root\scripts\Recover-Sandbox.ps1"
-```
-
-`Recover-Sandbox.ps1` 会**先验证**两件事：① 隧道网卡 Up 且到上游 IP 的路由走隧道；② 启动网关并通过网关代理实测出口 IP 精确匹配期望值。两项都过了才删除 `QUARANTINE.lock`，并自动调用 `Start-Sandbox.ps1` 做完整验收。链不干净时它会拒绝删锁。
-
-### 想自己做故障演练验证效果？
-
-建议在**还没注入账号身份**的阶段测试（最安全）：
-
-1. **隔离锁拦手动启动**：`docker stop cc-claude`，在根目录手动建一个空文件 `QUARANTINE.lock`，再运行 `docker start cc-claude`。几秒后看门狗就会把它停掉。测完运行 `Recover-Sandbox.ps1` 恢复正常。
-2. **网关重启瞬断触发隔离**：在业务运行时执行 `docker restart cc-netgw`，网关重启的几秒里出口探测失败，看门狗会立刻写锁并停掉 `cc-claude`。这证明看门狗是真的在干活，不是摆设（所以以后别在 Claude 正在跑重要任务时随便重启网关）。
-3. **隧道掉线演练**：在隧道客户端界面点“断开”。看门狗检测到网卡掉线或路由偏离后，通常在约 10–20 秒内把业务隔离停掉。重新连上隧道后再跑 `Recover-Sandbox.ps1` 恢复。
-
----
-
-## 8. 为什么不用 GitHub 上现成的方案？（对比结论）
-
-我们查证过几个公开主流方案，都不能直接满足“只走指定独享静态代理 IP + 掉线硬隔离 + 无身份纯净”：
-
-- **Claude Code 官方 `.devcontainer/init-firewall.sh`**（[anthropics/claude-code](https://github.com/anthropics/claude-code)）：在**同一个容器里**用 iptables+ipset 做目标域名解析 IP 白名单，需要给容器 `NET_ADMIN`/`NET_RAW` 权限，放 UDP 53 DNS 和宿主机子网，并且是**直连目标 IP**出去，不走你的上游 Basic 认证代理。在我们这种宽带直连代理端口会被重置、且必须固定从指定静态 IP 出去的场景下，它会直接从 WSL 出口或隧道节点 IP 出去，破坏固定身份。
-- **官方 `sandbox-runtime` 的 `srt-proxy`**（[anthropics/sandbox-runtime](https://github.com/anthropics/sandbox-runtime)）：定位本地进程沙箱，代理侧要求挂载 CA 证书做 TLS 解密终结（`--ca-fd`），上游父代理令牌文件只支持 `Bearer` 类型（不兼容上游 ISP 代理的 `Basic` 认证），且需要 Node >= 22.12 / Bun >= 1.4.4 环境。
-- **社区 Squid 双容器方案**（如 [MyKEms/claude-code-sandbox](https://github.com/MyKEms/claude-code-sandbox)）：双容器思路和我们一致，说明这条路是对的；但它的 Squid 默认直连公网目标 IP（没强制走上游固定 IP 父代理），没有给网关容器自身加“只准去这一个上游 IP:端口”的 iptables 锁，并且会把宿主机 SSH 私钥/agent、主机 `~/.claude` 或 `ANTHROPIC_API_KEY` 直接挂进/传进业务容器，不符合我们“初始零身份、凭据隔离”的要求。
-
-借鉴其合理经验的一点：Squid 默认读超时常设几十分钟，所以我们的 `gateway_proxy.py` 把隧道空闲超时设成了 **3600 秒**（1 小时），避免模型长思考或执行耗时命令时因为 2 分钟没字节流动而被误判断流。
-
----
-
-## 9. 常见问题排查（Troubleshooting）
-
-| 报错 / 现象 | 原因 | 解决办法 |
-| --- | --- | --- |
-| `Docker daemon is not reachable` / 找不到 docker | Docker Desktop 没启动，或 WSL 版本太老 | 先启动 Docker Desktop 等右下角图标稳定；报 WSL update 就管理员运行 `wsl --update --web-download` 后重启 Docker Desktop；检查 `.env` 里 `DOCKER_EXE` 路径写对没 |
-| `ABORT: Underlay TUN adapter ... is not active or route ... is not via that adapter` | 隧道没连、TUN 没开，或系统路由把上游 IP 分到物理网卡了 | 在隧道客户端里开启 TUN 并连接美国节点；用 `Find-NetRoute -RemoteIPAddress <上游IP>` 检查实际走路由的网卡名，和 `.env` 里 `UNDERLAY_ADAPTER_NAME` 对齐 |
-| 界面显示隧道“已连接”，但路由表里找不到隧道默认路由 | 禁启用网卡导致隧道路由丢失（部分客户端通病） | 在隧道客户端窗口点断开再连接，不要禁用启用网卡；然后跑 `Recover-Sandbox.ps1` |
-| `QUARANTINE.lock exists. Refusing to start.` | 之前探测失败或故障演练留了隔离锁 | 先看 `logs\watchdog-*.log` 找原因，链路恢复后运行 `Recover-Sandbox.ps1`（不建议不看原因直接手删锁） |
-| `Gateway local proxy did not confirm exact expected exit IP` | 上游代理没通、账号密码文件格式错、隧道没把上游 IP 的流量运出去 | 检查 `secrets\nm_auth.txt` 是不是严格一行 `user:password`；宿主机连着隧道时手动 `curl.exe -x http://user:pass@IP:PORT https://api.ipify.org` 测代理本身通不通 |
-| 验收日志里出现 `curl: (7) Failed to connect to 1.1.1.1` 但验收通过 | 这是故意做的“去代理直连测试”预期失败输出 | 正常现象，说明业务容器绕不过代理 |
-| PS 5.1 跑 `.ps1` 报乱码或语法错误 | 手动编辑脚本时往 `.ps1` 里写了中文等非 ASCII 字符 | 保持 `.ps1` 纯英文 ASCII；中文路径或中文网卡名统一写到 `.env` 里，脚本通过 UTF-8 读 `.env` 获得 |
-| 构建镜像时 `apt-get` 连上游代理超时 | 构建期包下载量大、并发高导致偶发超时 | 确认隧道客户端在构建全程保持连接，然后重跑 `Build-Sandbox.ps1`（镜像分层缓存，前面成功的层不会重来） |
-| OAuth 登录时浏览器跳出的页面语言/地区不对 | 用了宿主机默认中文浏览器直连打开授权链接 | 严格按第 6 节方案 B 用 `en-US` + 对应时区 + 走同一上游代理的干净浏览器 Profile 打开 |
-
----
-
-## 10. 安全边界与注意纪律（诚实说明）
-
-- **能防住的**：沙箱内 Claude 进程的公网出口漂移（掉线/换 IP 立即断网停机，绝不回退家庭宽带）、上游代理密码对业务容器和镜像层的泄露、容器内程序随意读写宿主机文件（只读根文件系统 + 仅开放 `workspace` 目录和 `claude` 配置卷）、未经授权的进程绕过看门狗重启业务。
-- **不会自动防住、需要你自己注意的**：
-  - 宿主机浏览器做 OAuth 登录时的语言、时区、公网 IP 指纹（除非按上面方案 B 配干净浏览器）；
-  - 宿主机上**其他软件**的网络行为（沙箱只管容器里跑的东西）；
-  - 如果你主动在 `compose.yaml` 里加挂宿主机敏感目录（如整个盘符、SSH 密钥目录）或改回 `privileged: true`，安全保证即失效。
-- **日常纪律**：
-  - `.env` 和 `secrets\nm_auth.txt` 永远不要发给外人或推到自己 fork 的公开分支，提交前 `git status` 看一眼；
-  - 截图发给别人求助时，把代理账号密码、你的独享 IP（如果不想公开）、隧道客户端账号信息打码；
-  - 上游独享静态代理如果有“免费更换 IP”之类的权益，**默认别随便换**：换了 IP 就意味着 `EXPECTED_EXIT_IP`、时区归属地以及后续任何白名单都要同步改。
+- **这套东西能保住的**：Claude 在容器里访问外网的出口 IP 固定且不会偷跑回家庭宽带；代理密码不会被业务容器和镜像层看到；Claude 改不到你宿主机系统文件（根文件系统只读，只能写 `workspace` 目录和它自己的配置卷）。
+- **它管不到、要你自己留心的**：
+  - 你用宿主机浏览器登录 OAuth 时的 IP、语言、时区（所以第 4 节专门强调了干净浏览器配置）；
+  - 宿主机上**其他软件**的网络行为（沙箱只隔离容器里面的东西）；
+  - 你自己主动在 `compose.yaml` 里加挂 C 盘、D 盘、SSH 密钥目录，或者改成 `privileged: true`——那你等于自己把门拆了，出了问题别怪沙箱；
+  - **账号本身的风险**：号贩子手里的黑号、来路不明的虚拟卡充值、短时间暴力刷接口这些行为层面的风控，网络再干净也救不了。请用正规渠道账号并遵守 Anthropic 服务条款和当地适用法规。
+- **代理的“免费更换 IP”权益，能不用就别乱用**：换一个固定 IP 就等于换了网络身份。真换了新 IP，改 `.env` 里的 `UPSTREAM_PROXY_IP` 和 `EXPECTED_EXIT_IP`（顺带确认容器 `TZ` 时区跟新 IP 归属地对得上），然后重新双击 `Start-Claude.cmd` 就会自动按新配置拉起网关并验收启动，不用重新下载二进制或重建镜像。
+- **别泄露隐私**：`.env` 和 `secrets\nm_auth.txt` 永远不要发给别人或推到公开仓库。发报错截图求助时，把代理密码、代理 IP（如果不想公开）、隧道软件里的订阅账号信息打码。
