@@ -128,7 +128,7 @@ git clone https://github.com/wwwycj/claude-code-fixed-ip-sandbox.git D:\claude-s
 
 > 如果你之前已经手动配好了 `.env` 和密码文件，再双击 `OneClick-Setup.cmd` 它会自动识别出来，不会重问也不会覆盖，直接接着做后面的步骤。真想重新填一遍，在 PowerShell 里带 `-Reconfigure` 参数运行它就行，旧 `.env` 也会先备份成 `.env.bak_日期时间`（同样被 `.gitignore` 忽略，不会误传）。
 
-如果下载官方程序那步卡住了，先确认你的隧道客户端连着且开着 TUN；还不通就看看后面的手动第 5 步，用代理账号密码下载。
+如果下载官方程序那步卡住了，先确认你的隧道客户端连着且开着 TUN；还不通就看看后面的手动第 4 步，用代理账号密码下载。
 
 ### 3.3 以后每天怎么用：双击 `Start-Claude.cmd`
 
@@ -180,7 +180,7 @@ git clone https://github.com/wwwycj/claude-code-fixed-ip-sandbox.git D:\claude-s
 
 适合不想包月、用多少充多少的情况。为了不把 Key 写进任何文件，我们每次用的时候临时喂给它一次：
 
-1. 先确保容器已经通过体检跑起来了（双击 `Start-Claude.cmd` 用 `-SkipEnter` 或直接跑手动第 8 步的 `Start-Sandbox.ps1`）。
+1. 先确保容器已经通过体检跑起来了（在仓库目录的 PowerShell 里跑 `.\Start-Claude.cmd -SkipEnter` 只启动不开窗口，或直接跑手动第 7 步的 `Start-Sandbox.ps1`）。
 2. 在 Windows 的 PowerShell 窗口里粘贴下面这段回车，它会隐藏输入让你贴 Key：
 
 ```powershell
