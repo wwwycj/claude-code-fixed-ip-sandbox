@@ -213,6 +213,8 @@ $plain = $null
 3. **关掉 WebRTC**（不然网页可能绕过代理读到你本机真实公网 IP）。
 4. **让这个浏览器强制走你那个上游固定 IP 代理**：最简单的办法是在里面装个 Proxy SwitchyOmega 之类的代理扩展，代理填你的上游 `IP:端口`（类型选 HTTP），第一次弹窗输你的代理账号密码（尽量不要把密码直接拼进浏览器启动命令行里，同电脑别的软件能看到命令行参数）。配好后先在这个浏览器里访问 `https://api.ipify.org` 确认显示的**正好是 `EXPECTED_EXIT_IP` 那个固定 IP**。
 
+> **想省事的话**：仓库里自带了一个一键干净登录浏览器启动器——双击 `Open-Login-Browser.cmd`，它会自动用一个独立的干净配置目录打开 Chrome，强制走你的上游固定 IP 代理（密码不在启动参数里，弹窗输账号密码就行）、带 `en-US` 语言参数、禁掉 WebRTC 非代理 UDP 泄露。它的详细用法和时区那一步怎么弄见**第 12.2 节**。
+
 确认这个干净浏览器查出来是固定美国 IP、时区语言也是美国之后，再在这个浏览器里打开 OAuth 链接登录授权，把拿到的验证码粘回沙箱黑框里。登录完可以在沙箱里敲 `claude auth status` 确认一下登录状态。
 
 > 合规提醒：按 Anthropic 官方条款，订阅 OAuth 令牌是给官方 Claude Code / Claude.ai 客户端用的。具体套餐、价格和条款以 Anthropic 官网实时页面为准，付费前自己先看一眼。
@@ -350,8 +352,10 @@ DOCKER_EXE=D:/Docker/Docker/resources/bin/docker.exe
 $Root = (Get-Location).Path
 [System.IO.File]::WriteAllText("$Root\secrets\nm_auth.txt", "你的用户名:你的密码", (New-Object System.Text.UTF8Encoding($false)))
 icacls "$Root\secrets\nm_auth.txt" /inheritance:r
-icacls "$Root\secrets\nm_auth.txt" /grant:r "$env:USERNAME:F" "SYSTEM:F"
+icacls "$Root\secrets\nm_auth.txt" /grant:r "${env:USERNAME}:F" "SYSTEM:F"
 ```
+
+> 小提醒：`${env:USERNAME}` 外面那对 `{}` 花括号千万别省。不写花括号的话，PowerShell 会把后面的 `:F` 一起当成变量名去查，查不到就展开成空字符串，结果把自己锁在文件外面。
 
 不放心的话可以敲 `git status --ignored` 看一眼：`.env` 和 `secrets/nm_auth.txt` 应该在 `Ignored files`（已忽略文件）里面。
 
@@ -493,10 +497,16 @@ $docker = "D:\Docker\Docker\resources\bin\docker.exe"
 ├── OneClick-Setup.cmd           # 【双击 1】首次安装引导（调 scripts/OneClick-Setup.ps1）
 ├── Start-Claude.cmd             # 【双击 2】一键体检启动并进入 Claude（调 scripts/OneClick-Start.ps1）
 ├── Stop-Claude.cmd              # 【双击 3】一键停止两个容器
+├── Backup-Sandbox.cmd           # 【双击加分】AES-256 加密打包配置与登录态（第 12.1 节）
+├── Restore-Sandbox.cmd          # 【双击加分】还原加密备份（支持把 .7z 拖上去）（第 12.1 节）
+├── Open-Login-Browser.cmd       # 【双击加分】一键打开干净 OAuth 登录专用 Chrome 窗口（第 12.2 节）
+├── Doctor.cmd                   # 【双击加分】一键生成自动脱敏体检单（第 12.3 节）
+├── LICENSE                      # MIT 开源协议
 ├── .env.example                 # 参数配置模板（复制成 .env 填你自己的值）
 ├── .gitattributes               # 强制 *.sh/*.py 用 LF、*.ps1/*.cmd 用 CRLF，防止 Windows 换行坑
-├── .gitignore                   # 忽略 .env、.env.bak*、真实密码文件、二进制、锁文件、日志、workspace
+├── .gitignore                   # 忽略 .env、密码、backups/、private-backup*、锁、日志、workspace 等
 ├── compose.yaml                 # 双容器配置：内网隔离、非 root 运行、只读文件系统、美式时区语言
+├── backups/                     # 运行时自动创建的加密备份存放目录（被 git 忽略，不在仓库里）
 ├── build/
 │   ├── Dockerfile.claude        # 业务镜像：Debian slim + en_US.UTF-8 + America/Chicago + 官方二进制
 │   ├── Dockerfile.gateway       # 网关镜像：Python3 + iptables + curl + CA 证书
@@ -504,7 +514,7 @@ $docker = "D:\Docker\Docker\resources\bin\docker.exe"
 │   ├── gateway_proxy.py         # 降权到 uid 10001 的 HTTP CONNECT 代理，只连上游 IP 并注入 Basic 认证
 │   └── settings.json            # 预置 Claude 设置：关闭自动更新
 ├── scripts/
-│   ├── Common.ps1               # 公共函数：按 UTF-8 读 .env；自动拉起并等待 Docker Desktop 就绪
+│   ├── Common.ps1               # 公共函数：按 UTF-8 读 .env、拉起 Docker、定位或询问安装 7-Zip
 │   ├── OneClick-Setup.ps1       # 一键安装引导主逻辑（已有配置默认不覆盖，重配先备份）
 │   ├── OneClick-Start.ps1       # 一键启动主逻辑（通不过检查绝不打开 Claude；可选 -SkipEnter 只启动不进窗口）
 │   ├── Fetch-ClaudeBinary.ps1   # 下载官方二进制和清单，纯 .NET 核对 SHA-256 与字节数
@@ -514,7 +524,11 @@ $docker = "D:\Docker\Docker\resources\bin\docker.exe"
 │   ├── Enter-Claude.ps1         # 进入运行中的容器跑交互式 claude
 │   ├── Watchdog.ps1             # 宿主机看门狗主循环（隧道、出口 IP 防误杀复核、健康接口三重巡检）
 │   ├── Install-Watchdog.ps1     # 注册 SYSTEM 开机自启计划任务
-│   └── Recover-Sandbox.ps1      # 验证隧道和出口 IP 都干净后才清锁并重新验收启动
+│   ├── Recover-Sandbox.ps1      # 验证隧道和出口 IP 都干净后才清锁并重新验收启动
+│   ├── Backup-Sandbox.ps1       # 导出配置卷 + 7-Zip AES-256 加密（连文件名单一起加密）
+│   ├── Restore-Sandbox.ps1      # 解密校验 + 旧文件安全备份 + 配置卷还原 + 自动全套验收
+│   ├── Start-CleanLoginBrowser.ps1 # 独立配置目录 + 强制代理 + WebRTC 限制的登录专用浏览器
+│   └── Doctor.ps1               # 只读采集状态并多重脱敏生成纯文本体检单
 └── secrets/
     └── nm_auth.example.txt      # 凭据文件格式示例（单行 username:password）
 ```
@@ -523,9 +537,140 @@ $docker = "D:\Docker\Docker\resources\bin\docker.exe"
 
 - **这套东西能保住的**：Claude 在容器里访问外网的出口 IP 固定且不会偷跑回家庭宽带；代理密码不会被业务容器和镜像层看到；Claude 改不到你宿主机系统文件（根文件系统只读，只能写 `workspace` 目录和它自己的配置卷）。
 - **它管不到、要你自己留心的**：
-  - 你用宿主机浏览器登录 OAuth 时的 IP、语言、时区（所以第 4 节专门强调了干净浏览器配置）；
+  - 你用宿主机浏览器登录 OAuth 时的 IP、语言、时区（所以第 4 节专门强调了干净浏览器配置，第 12.2 节还给了个一键启动器）；
   - 宿主机上**其他软件**的网络行为（沙箱只隔离容器里面的东西）；
   - 你自己主动在 `compose.yaml` 里加挂 C 盘、D 盘、SSH 密钥目录，或者改成 `privileged: true`——那你等于自己把门拆了，出了问题别怪沙箱；
   - **账号本身的风险**：号贩子手里的黑号、来路不明的虚拟卡充值、短时间暴力刷接口这些行为层面的风控，网络再干净也救不了。请用正规渠道账号并遵守 Anthropic 服务条款和当地适用法规。
 - **代理的“免费更换 IP”权益，能不用就别乱用**：换一个固定 IP 就等于换了网络身份。真换了新 IP，改 `.env` 里的 `UPSTREAM_PROXY_IP` 和 `EXPECTED_EXIT_IP`（顺带确认容器 `TZ` 时区跟新 IP 归属地对得上），然后重新双击 `Start-Claude.cmd` 就会自动按新配置拉起网关并验收启动，不用重新下载二进制或重建镜像。
 - **别泄露隐私**：`.env` 和 `secrets\nm_auth.txt` 永远不要发给别人或推到公开仓库。发报错截图求助时，把代理密码、代理 IP（如果不想公开）、隧道软件里的订阅账号信息打码。
+
+---
+
+## 12. 几个加分小工具：加密备份搬家、干净登录浏览器、一键体检单
+
+前面 3 个 `.cmd`（装、开、关）是天天要用的主力，下面这 4 个 `.cmd` 是你用一阵子后肯定会需要的“加分工具”。全部都可以直接双击，不用敲命令。
+
+| 双击哪个文件 | 它是干嘛的 | 一句话使用场景 |
+| --- | --- | --- |
+| `Backup-Sandbox.cmd` | 把配置和 Claude 登录态打成一个加密压缩包 | 想换电脑、重装系统前留个底 |
+| `Restore-Sandbox.cmd` | 把加密压缩包还原到本机 | 在新电脑上恢复登录态和配置 |
+| `Open-Login-Browser.cmd` | 开一个干净独立的 Chrome 登录窗口 | 专门用来开 OAuth 授权页登录 Claude |
+| `Doctor.cmd` | 生成本机体检报告并自动打码脱敏 | 出故障了想找人（或找 AI）帮忙看日志 |
+
+---
+
+### 12.1 多机加密备份与还原（换电脑搬家神器）
+
+#### 备份包里装了什么？没装什么？
+
+先搞清楚边界，别以为打包了就啥都有：
+
+- **装了这三样**：
+  1. `.env`（你填的代理 IP、端口、网卡名等配置）；
+  2. `secrets\nm_auth.txt`（代理账号密码）；
+  3. Docker 配置卷 `cc-claude-config`（重点是这里面的 **Claude 登录令牌 `.credentials.json`** 和设置，换电脑不用重新走 OAuth 登录就靠它）。
+- **没装 `workspace\` 文件夹**：你平时在 `workspace\` 里放的代码和项目文件**不在**备份包里。要搬家的话，请自己用 U 盘或移动硬盘把仓库下的 `workspace\` 文件夹另外拷一份过去。
+
+#### 安全性：密码和文件名都锁死了
+
+- 压缩包用的是 **AES-256 加密**，而且开了**文件名单加密**（`-mhe=on`）。别人就算捡到了你的 `.7z` 文件、没有密码，连里面有哪些文件都看不到，更别说读内容。
+- 密码至少 **8 位**，输入时黑框里**一个字符都不会显示**（连星号都没有），这是正常的，输完回车就行；第一次输完会让你再输一遍确认。
+- **密码一定要记牢，忘了没有任何办法找回**：AES-256 没有后门，谁也解不开。别设 `12345678`，建议设一句自己记得住的英文词组加数字。密码也不要和压缩包存在同一个公开网盘文件夹里。
+
+#### 如果电脑没装 7-Zip 会怎样？
+
+第一次运行 `Backup-Sandbox.cmd` 或 `Restore-Sandbox.cmd` 时，如果脚本没找到 7-Zip，它会先停下来问你一句话（英文）：
+
+`Allow installing official 7zip.7zip via winget now? Type Y to install, or press Enter to cancel (N)`
+
+- 输入 **`Y`** 再回车：才允许用系统自带的 `winget` 静默安装官方 7-Zip（`7zip.7zip`），装完自动接着干活。
+- **直接按回车**（或输入别的）：拒绝安装，脚本直接退出并提示你去官网 `https://www.7-zip.org/` 自己下载安装。**绝不会不声不响偷装软件。**
+
+#### 怎么做备份？
+
+1. 建议先双击 `Stop-Claude.cmd` 把沙箱停干净（不停也能备份，脚本会用只读方式导出数据卷快照，但停了最干净）。
+2. 双击 `Backup-Sandbox.cmd`，按提示输两遍密码。
+3. 成功后压缩包会放在仓库下的 `backups\` 文件夹里，名字类似：
+   `sandbox-backup-20261228-153000.7z`
+   这个 `backups\` 文件夹我们已经写进了 `.gitignore`，不会被 git 传上去。**但你自己也别把这个 `.7z` 发到 GitHub 或任何公开群/论坛里！** 里面毕竟有你还原登录态所需的全部钥匙，只是被密码锁住了。
+
+> 想让备份包里连那 326 MB 的 Claude 官方程序本体也一起带上（新电脑就不用重新下载了），可以在 PowerShell 里这样跑：
+> `powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Backup-Sandbox.ps1" -IncludeBinary`
+
+#### 怎么做还原？（顺序很重要，照着做不容易出错）
+
+**先把最重要的一句红线放在前面：**
+
+> **两台电脑绝对不能同时用同一个 Claude 账号跑任务！**
+> 同一个账号一会儿从这个美国 IP 发请求、一会儿从另一个网络发请求（哪怕两个都是美国 IP），或者两边令牌互相刷新打架，都是实打实的风控雷区。
+> **搬家的正确顺序是：旧电脑备份好 → 旧电脑双击 `Stop-Claude.cmd` 停掉不再用 → 把 `.7z` 拷到新电脑 → 新电脑还原并启动 → 之后只在新电脑上跑。**
+
+**如果是一台全新的电脑，请按下面顺序来：**
+
+1. 在新电脑上装好 **Docker Desktop** 和 **7-Zip**（7-Zip 也可以让脚本问的时候按 Y 自动装），把本仓库下载/克隆好（比如放在 `D:\claude-sandbox`）。
+2. 先在新电脑跑一遍 `OneClick-Setup.cmd`。
+   - 有人要问：“我都要还原老电脑的配置了，为啥还要先装一遍？”
+   - 原因很实在：还原脚本只负责搬**配置和登录数据**，它不负责构建 Docker 镜像。你得先靠 `OneClick-Setup.cmd` 把两个镜像（`cc-claude:1.0`、`cc-netgw:1.0`）构建出来、把系统看门狗注册好。这一步**不会往容器里塞任何 Claude 账号**，跑完只是验证新电脑网络环境没问题。跑完双击一次 `Stop-Claude.cmd` 把它停掉。
+3. 在新电脑上**连好隧道客户端**（美国节点、开 TUN），再双击 `Restore-Sandbox.cmd`（如果新电脑的隧道软件网卡名跟老电脑不一样，先连上也没事，后面有提示教你怎么改网卡名）：
+   - **最省事**：直接把拷过来的 `.7z` 文件**拖拽**到 `Restore-Sandbox.cmd` 图标上松手。
+   - **或者**：把 `.7z` 放进新电脑仓库的 `backups\` 文件夹，直接双击 `Restore-Sandbox.cmd`，屏幕上会列出列表让你输序号（只有一个包时直接回车默认选 1）。
+4. 它会警告你“这会覆盖本机的 `.env`、密码文件和配置卷”，确认没问题就输入 **`YES`** 回车，然后隐藏输入压缩包密码。
+5. 它会自动完成下面几件事：
+   - 先把新电脑当前的 `.env` 和 `nm_auth.txt` 存到 `private-backup-before-restore-日期_时间\` 文件夹（后悔药，同样被 git 忽略）。
+   - **注意**：配置卷 `cc-claude-config` 会先清空再写入备份内容——也就是说，如果新电脑本来已经登录过另一个 Claude 账号，那个登录态会被顶掉，以备份包里的为准。
+   - 把 `nm_auth.txt` 权限重新锁死为“当前用户 + SYSTEM 可读”，并自动试读一次确认不会把你自己锁在门外。
+   - 导入配置卷，然后自动调用底层验收脚本做**全套匿名体检**（直连必须失败、出口 IP 必须等于 `EXPECTED_EXIT_IP` 等）。
+
+**还原完如果提示黄字 `[WARN]` 是什么意思？**
+说明老电脑备份里的 `DOCKER_EXE`（Docker 程序路径）或 `UNDERLAY_ADAPTER_NAME`（隧道网卡名）在新电脑上对不上号。
+- 文件和数据其实已经还原成功了，别慌。
+- 打开仓库根目录的 `.env`（用记事本打开就行），对照新电脑改两处：`UNDERLAY_ADAPTER_NAME` 改成新电脑 `Get-NetAdapter` 查到的隧道网卡名，`DOCKER_EXE` 改成新电脑 `docker.exe` 的真实路径。
+- 保存后双击 `Start-Claude.cmd` 重新体检启动即可。
+- 如果最后自动体检没过、产生了隔离锁 `QUARANTINE.lock`，也别慌，多半是还原时隧道还没连好。把隧道连好再双击一次 `Start-Claude.cmd` 就会自动恢复。
+
+---
+
+### 12.2 一键干净 OAuth 登录浏览器（`Open-Login-Browser.cmd`）
+
+第 4 节讲过：Claude 的授权链接是在你 Windows 的浏览器里打开的，直接用平时的中文 Chrome 打开，就会带着家庭宽带 IP 和中文语言去碰你的账号。
+
+双击 `Open-Login-Browser.cmd`，比手动配代理插件省事很多：
+
+1. **它会自动做什么：**
+   - 找本机 Chrome（默认路径下的 Chrome；找不到会提示你先装 Chrome）；
+   - 在仓库**外面**建一个专门的干净配置目录：`C:\Users\<你的用户名>\AppData\Local\ClaudeSandboxLoginProfile`（里面没有任何你的历史书签、Cookie，也不会被 git 看到）；
+   - 强制这个浏览器走 `.env` 里配的上游固定 IP 代理（密码**不写**在命令行里，同电脑别的软件读进程列表也看不到你的密码）；
+   - 带上 `--lang=en-US` 英文参数，关掉 WebRTC 的非代理 UDP 外连（防 WebRTC 泄露真实 IP）；
+   - 自动打开第一个页面 `https://api.ipify.org` 让你核对 IP。
+2. **你接下来手动做这几步：**
+   - **弹代理认证框时**：Chrome 可能会弹一个小窗口让你输代理用户名和密码——**这里输的是你买代理商家的账号密码，不是 Claude 账号密码！**
+   - **看第一页显示的 IP**：确认网页里显示的那串 IP **跟你的固定 IP（`EXPECTED_EXIT_IP`）一模一样**，不一样就千万别往下登录！
+   - **时区问题（说句实在话）**：容器里面的时区我们固定成了美国达拉斯（`America/Chicago`），但 **Windows 桌面上的 Chrome 读的是 Windows 系统时钟的时区**。只要你的 Windows 还挂着北京时间（UTC+8），网页 JS 查到的时区就还是 UTC+8。脚本为了安全**不会偷偷帮你改系统时区**。如果你很在意时区跟 IP 完全一致，可以临时手动改一下：
+     - 右键任务栏右下角时间 → “调整日期/时间” → 关掉“自动设置时区” → 时区选 **`(UTC-06:00) 中部时间（美国和加拿大）`**；
+     - 在干净浏览器里把 OAuth 登录授权做完、把验证码粘回沙箱黑框；
+     - 关掉这个干净浏览器窗口，再把 Windows 时区改回 **`(UTC+08:00) 北京`**（改回后把“自动设置时区”打开也行）。
+   - **只在这个窗口里干一件事**：只拿它打开 Claude 的 OAuth 授权链接，别拿它刷 YouTube、逛淘宝或登你的私人邮箱。授权完确认沙箱里 `claude auth status` 显示已登录后，把这个窗口关掉就行。平时跑 Claude 是在容器里跑的，不依赖这个浏览器开着。
+
+---
+
+### 12.3 一键脱敏体检单（`Doctor.cmd`）
+
+遇到毛病想找人帮忙看，最头疼的就是贴日志怕暴露 IP 密码，或者自己抓一堆命令又抓不全。双击 `Doctor.cmd` 就行：
+
+- **绝对只读，放心点**：它**不会**启停任何容器、**不会**改 `.env`、**不会**改网络或代理设置，也不会去读取容器里的环境变量列表（怕里面有你的 Key）。
+- **它会查什么**：Windows 版本和虚拟化状态（会自动结合 Hyper-V 标志判断，不会因为 WMI 误报就吓你说没开虚拟化）、WSL 版本和发行版、Docker 和 Compose 版本、`.env` 必填项有没有填（只看在不在，不看具体内容）、隧道网卡在不在线、去上游代理的路是不是走隧道网卡、系统代理开关状态、密码文件格式和权限、有没有隔离锁以及锁的原因、看门狗计划任务状态、今天的看门狗日志最后 15 行、两个容器的运行状态/用户/网络模式/只读权限、业务容器默认网关数（正常是 0）、容器时区和语言。
+- **自动脱敏做到了什么程度：**
+  - 所有 IPv4 地址统一打码成 `203.0.*.*` 这种前两段可见、后两段 `*.*` 的形式；
+  - 代理密码、完整的 `用户名:密码` 串、完整上游 IP、你的 Windows 登录用户名、电脑名字、早期日志里残留的相关软件名，统统替换成 `<...>` 占位符；
+  - 非 ASCII 字符（比如日志里万一出现的汉字）也会替换成 `<non-ascii>`，避免漏出你的中文网卡名或电脑昵称；
+  - 写完前还有一道**硬检查**：只要发现完整密码或完整上游 IP 还在文本里，直接报错拒绝写盘。
+- **报告在哪**：生成在 `logs\doctor-report-日期-时间.txt`，同时屏幕上也会打印一份。
+- **最后一句良心建议**：自动打码已经做得很严了，但你把文件发给陌生人或贴到 GitHub Issues 前，**还是自己用记事本打开扫一眼**（也就一页纸）。这个报告不包含你跟 Claude 的聊天内容或代码，放心。
+
+---
+
+### 12.4 开源协议与仓库自带的保护
+
+- 本仓库采用 **MIT 开源协议**（根目录 `LICENSE` 文件）。简单说就是：随便用、随便改、随便分享，商用也行，只要保留原作者版权声明就行；同时软件按“现状”提供，作者不对使用后果做担保（这也是开源软件的常规条款，配合第 11 节的合规提醒一起看）。
+- `.gitignore` 已经替你挡住了这些容易泄密的文件：`.env`、`.env.bak*`、`secrets/nm_auth.txt`、加密备份目录 `backups/`、还原前的旧配置备份 `private-backup*/`、`QUARANTINE.lock`、日志 `logs/`、工作目录 `workspace/` 以及下载的二进制文件。
+- 如果你以后 fork 了自己的仓库想往上推代码，每次 `git push` 前花两秒钟敲一句 `git status --ignored`，确认上面这些东西都在 `Ignored files`（已忽略）那一栏里、不在待提交列表里，就稳了。

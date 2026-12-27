@@ -198,6 +198,8 @@ That contradicts the US fixed-IP story inside the container. Use a **dedicated, 
 3. **WebRTC**: disabled or restricted so it can't leak your host/public IP outside the proxy.
 4. **Proxy**: forced through **the same upstream fixed IP** (e.g., a proxy extension pointing to `http://<UPSTREAM_PROXY_IP>:<UPSTREAM_PROXY_PORT>` and entering credentials in the prompt — avoid putting passwords on browser command-line arguments where local process listings can read them).
 
+> **Shortcut:** instead of setting all this up by hand, double-click `Open-Login-Browser.cmd` in the repo root. It opens Chrome with a separate clean profile folder (outside the repo), forces your upstream fixed proxy IP (no password on the command line — Chrome asks for it in a prompt), passes `--lang=en-US`, and blocks non-proxied WebRTC UDP. See **Section 12.2** for details and how to handle the browser timezone.
+
 Before opening the OAuth URL in that profile, visit `https://api.ipify.org` in it and confirm it shows **exactly** `EXPECTED_EXIT_IP`. Complete the OAuth approval there, paste the code back into `claude`, and check `claude auth status` inside the container.
 
 Compliance note: per Anthropic's official terms, subscription OAuth tokens are meant for official Claude Code / Claude.ai usage. Verify current plan details and pricing on Anthropic's official pages.
@@ -325,8 +327,10 @@ DOCKER_EXE=C:/Program Files/Docker/Docker/resources/bin/docker.exe
 ```powershell
 [System.IO.File]::WriteAllText("$Root\secrets\nm_auth.txt", "your_username:your_password", (New-Object System.Text.UTF8Encoding($false)))
 icacls "$Root\secrets\nm_auth.txt" /inheritance:r
-icacls "$Root\secrets\nm_auth.txt" /grant:r "$env:USERNAME:F" "SYSTEM:F"
+icacls "$Root\secrets\nm_auth.txt" /grant:r "${env:USERNAME}:F" "SYSTEM:F"
 ```
+
+> Small but important: keep the braces in `${env:USERNAME}`. Without them, PowerShell treats `:F` as part of the variable name, looks up a non-existent variable, expands to an empty string, and locks you out of your own credential file.
 
 Verify with `git status --ignored` that `.env` and `secrets/nm_auth.txt` appear under ignored files.
 
@@ -479,10 +483,16 @@ We reviewed three mainstream options before building this, and none met all thre
 ├── OneClick-Setup.cmd           # Double-click 1: initial setup wizard entry (scripts/OneClick-Setup.ps1)
 ├── Start-Claude.cmd             # Double-click 2: verified one-click start & enter Claude (scripts/OneClick-Start.ps1)
 ├── Stop-Claude.cmd              # Double-click 3: stop both containers
+├── Backup-Sandbox.cmd           # Bonus: create AES-256 encrypted config + login-state backup (Section 12.1)
+├── Restore-Sandbox.cmd          # Bonus: restore encrypted backup (supports dragging a .7z onto it) (Section 12.1)
+├── Open-Login-Browser.cmd       # Bonus: open clean Chrome window for OAuth login only (Section 12.2)
+├── Doctor.cmd                   # Bonus: generate auto-redacted diagnostic report (Section 12.3)
+├── LICENSE                      # MIT open-source license
 ├── .env.example                 # Config template (copy to .env; never commit real .env)
 ├── .gitattributes               # LF for *.sh/*.py, CRLF for *.ps1/*.cmd
-├── .gitignore                   # Ignores .env, .env.bak*, credentials, binary, locks, logs, workspace
+├── .gitignore                   # Ignores .env, .env.bak*, credentials, backups/, private-backup*, locks, logs, workspace
 ├── compose.yaml                 # Two-container topology, internal network, cap drops, US locale/TZ env
+├── backups/                     # Created at runtime for encrypted backups (git-ignored, not in repo)
 ├── build/
 │   ├── Dockerfile.claude        # Business image: Debian slim + en_US.UTF-8 + America/Chicago + binary
 │   ├── Dockerfile.gateway       # Gateway image: Python 3 + iptables + curl + CA certs
@@ -490,7 +500,7 @@ We reviewed three mainstream options before building this, and none met all thre
 │   ├── gateway_proxy.py         # Non-root (uid 10001) HTTP CONNECT relay with Basic upstream auth
 │   └── settings.json            # Seed settings disabling auto-updater
 ├── scripts/
-│   ├── Common.ps1               # UTF-8 .env reader + Ensure-DockerRunning (auto-starts Docker Desktop)
+│   ├── Common.ps1               # UTF-8 .env reader + Ensure-DockerRunning + 7-Zip locator (asks before winget install)
 │   ├── OneClick-Setup.ps1       # Initial setup logic (never overwrites .env/creds unless -Reconfigure, backs up first)
 │   ├── OneClick-Start.ps1       # Fail-closed launcher (-SkipEnter starts sandbox without interactive window)
 │   ├── Fetch-ClaudeBinary.ps1   # Downloads official binary + manifest, pure .NET SHA-256/size check
@@ -500,7 +510,11 @@ We reviewed three mainstream options before building this, and none met all thre
 │   ├── Enter-Claude.ps1         # Interactive claude session via docker exec -it
 │   ├── Watchdog.ps1             # External watchdog loop (TUN route, exit IP anti-flap check, health URL)
 │   ├── Install-Watchdog.ps1     # Registers SYSTEM Scheduled Task with built-in powershell.exe
-│   └── Recover-Sandbox.ps1      # Verifies link + gateway exit IP before clearing lock and re-accepting
+│   ├── Recover-Sandbox.ps1      # Verifies link + gateway exit IP before clearing lock and re-accepting
+│   ├── Backup-Sandbox.ps1       # Exports config volume + 7-Zip AES-256 archive with encrypted file names
+│   ├── Restore-Sandbox.ps1      # Decrypts + saves pre-restore copies + restores volume + runs acceptance
+│   ├── Start-CleanLoginBrowser.ps1 # Isolated profile + forced proxy + WebRTC limits login browser
+│   └── Doctor.ps1               # Read-only status collector with multi-layer redaction
 └── secrets/
     └── nm_auth.example.txt      # Single-line username:password format example
 ```
@@ -516,7 +530,7 @@ We reviewed three mainstream options before building this, and none met all thre
 - Fail-closed stopping and persistent lock enforcement on link/IP anomalies.
 
 **What it does not automatically protect (your job):**
-- Host browser fingerprints during OAuth login (unless you follow the clean browser profile steps above).
+- Host browser fingerprints during OAuth login (unless you use the clean browser steps above or `Open-Login-Browser.cmd` in Section 12.2).
 - Network behavior of other apps on your Windows host (the sandbox only governs containers).
 - Deliberate weakening by you: mounting host drives or SSH keys into `compose.yaml`, setting `privileged: true`, or deleting `QUARANTINE.lock` by hand without fixing the network.
 - **Account-level risk**: grey-market purchased accounts, suspicious payment methods, or abusive request patterns can still get accounts banned regardless of network quality. Use legitimate accounts, follow Anthropic's Terms of Service and applicable regional laws.
@@ -525,3 +539,121 @@ We reviewed three mainstream options before building this, and none met all thre
 - Never commit or share `.env` or `secrets\nm_auth.txt` (`.gitignore` blocks them and `.env.bak*` backups, but still check `git status` before pushing to a fork).
 - Mask proxy passwords, your dedicated proxy IP, and tunnel subscription details in screenshots when asking for help.
 - Avoid "free IP change" perks from your proxy provider unless you really mean it. A new IP is a new identity — if you do change it, update `UPSTREAM_PROXY_IP` and `EXPECTED_EXIT_IP` in `.env` (and align `TZ` with the new IP's region), then run `Start-Claude.cmd` (Compose automatically recreates the gateway with the new environment and runs acceptance; no image rebuild or binary re-download needed).
+
+---
+
+## 12. Bonus tools: encrypted backup & restore, clean login browser, anonymized Doctor report
+
+The three main `.cmd` files (`OneClick-Setup`, `Start-Claude`, `Stop-Claude`) cover daily use. These four extra `.cmd` files are here for the things you'll eventually run into: moving to a new PC, logging in cleanly, or asking someone for help. All four can simply be double-clicked.
+
+| Double-click this | What it does | Typical moment to use it |
+| --- | --- | --- |
+| `Backup-Sandbox.cmd` | Packs config + Claude login state into an encrypted archive | Before switching PCs or reinstalling Windows |
+| `Restore-Sandbox.cmd` | Restores that encrypted archive onto a PC | Setting up a second PC with your existing login |
+| `Open-Login-Browser.cmd` | Opens a clean, isolated Chrome window for OAuth | Authorizing Claude login without your Chinese browser |
+| `Doctor.cmd` | Builds a system report with automatic redaction | Asking a friend or an AI for troubleshooting help |
+
+### 12.1 Encrypted backup & restore between PCs
+
+#### What's inside the archive — and what's NOT
+
+Be clear on the scope so you don't assume everything got packed:
+
+- **Three things ARE included:**
+  1. `.env` (upstream IP, port, adapter name, Docker path, etc.);
+  2. `secrets\nm_auth.txt` (proxy username and password);
+  3. The Docker config volume `cc-claude-config` — most importantly **Claude's login token (`.credentials.json`)** and settings, so your second PC doesn't have to go through OAuth again.
+- **Your `workspace\` folder is NOT included.** Any project code or files you put in `workspace\` stay behind. If you want them on another PC, copy the `workspace\` folder yourself with a USB drive or external disk.
+
+#### Security details (and password reality check)
+
+- The archive uses **AES-256 encryption with encrypted file names** (`-mhe=on`). Anyone who gets hold of the `.7z` without the password can't read the contents — they can't even list the file names inside it.
+- Password must be at least **8 characters**. When typing it in the black console window, **nothing shows on screen** (no dots, no asterisks) — that is normal. Type it (or paste and press Enter), then type it a second time to confirm.
+- **Lose the password and nobody can open it.** There is no recovery backdoor in AES-256. Don't use `12345678`; pick a passphrase you'll remember. Also never send the `.7z` archive and its password in the same chat message or store them together in a public cloud folder.
+
+#### What if 7-Zip isn't installed yet?
+
+The first time you run `Backup-Sandbox.cmd` or `Restore-Sandbox.cmd` on a PC without 7-Zip, the script stops and asks (in English):
+
+`Allow installing official 7zip.7zip via winget now? Type Y to install, or press Enter to cancel (N)`
+
+- Type **`Y`** and press Enter: it installs the official `7zip.7zip` package quietly via Windows' built-in `winget`, then continues your backup/restore.
+- Just **press Enter** (or type anything other than Y): it **cancels without installing anything**, tells you to download 7-Zip from `https://www.7-zip.org/`, and exits. It never silently downloads and installs software behind your back.
+
+#### Making a backup
+
+1. Optional but tidy: double-click `Stop-Claude.cmd` first (the backup works either way — it reads the volume via a temporary offline read-only container — but a stopped state is cleanest).
+2. Double-click `Backup-Sandbox.cmd` and enter your password twice.
+3. The `.7z` file appears in `backups\` inside the repo folder, named like `sandbox-backup-20261228-153000.7z`.
+   - That `backups\` folder is in `.gitignore`, so git won't upload it.
+   - Still: **never upload this `.7z` to GitHub, forums, or public group chats.** It holds everything needed to log into your Claude account, protected only by your password.
+
+> Tip: if you also want the ~326 MB Claude binary packed so the second PC doesn't have to download it, run from PowerShell:
+> `powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\Backup-Sandbox.ps1" -IncludeBinary`
+
+#### Restoring a backup (order matters — read this before clicking)
+
+> **Hard rule: NEVER run the same Claude account on two PCs at the same time.**
+> Two machines hitting Anthropic concurrently from different network paths (even if both are US IPs) and refreshing tokens against each other is a classic risk-control trigger.
+> **Safe move sequence:** make backup on PC A → double-click `Stop-Claude.cmd` on PC A and stop using it there → copy the `.7z` to PC B → restore and start on PC B → from then on, run Claude only on PC B.
+
+**If PC B is a brand-new computer, do it in this exact order:**
+
+1. On PC B, install **Docker Desktop** and get this repo onto it (e.g., `D:\claude-sandbox`). You can install 7-Zip yourself or press `Y` when the restore script offers to install it.
+2. Run **`OneClick-Setup.cmd` once on PC B** first.
+   - *Why run setup if I'm about to overwrite the config with my backup?*
+   - Because the restore script moves **config and login data**, not Docker images. Setup builds the two required images (`cc-claude:1.0` and `cc-netgw:1.0`) and registers the watchdog. `compose.yaml` uses fixed image names with `pull_policy: never` and no build section, so `Start-Sandbox.ps1` expects those images to already exist. Setup injects **no Claude account identity** — it only builds and verifies an anonymous sandbox. Once it finishes, double-click `Stop-Claude.cmd` to stop it.
+3. Connect your tunnel client on PC B (**US node, TUN mode ON**). Then run `Restore-Sandbox.cmd` in one of two ways:
+   - **Easiest:** drag the `.7z` file and drop it directly onto `Restore-Sandbox.cmd`.
+   - **Or:** put the `.7z` inside PC B's `backups\` folder, double-click `Restore-Sandbox.cmd`, and pick its number from the list (press Enter for the default #1).
+4. It warns that `.env`, the credential file, and the config volume will be overwritten. Type **`YES`** to proceed, then type the archive password (input hidden).
+5. Here is what it does automatically:
+   - Saves PC B's current `.env` and `nm_auth.txt` into a `private-backup-before-restore-<timestamp>\` folder first (a safety net, also git-ignored).
+   - **Heads up:** the Docker volume `cc-claude-config` is cleared and replaced with the backup's contents. If PC B already had a different Claude login in that volume, it gets replaced by the backed-up login.
+   - Re-applies NTFS ACL on `nm_auth.txt` (`${env:USERNAME}:F` + `SYSTEM:F`) and immediately test-reads the file to make sure **you** didn't get locked out of it.
+   - Imports the volume and runs the full anonymous `Start-Sandbox.ps1` acceptance gate (direct egress must fail, exit IP must match `EXPECTED_EXIT_IP`, etc.).
+
+**What if yellow `[WARN]` lines show up at the end?**
+It means `DOCKER_EXE` or `UNDERLAY_ADAPTER_NAME` from the old PC doesn't match PC B's machine.
+- Your files and volume are already restored — nothing is broken.
+- Open `.env` in Notepad and fix `UNDERLAY_ADAPTER_NAME` (check PC B's exact adapter `Name` with `Get-NetAdapter`) and/or `DOCKER_EXE` (PC B's `docker.exe` path).
+- Save `.env` and double-click `Start-Claude.cmd` to run startup checks again.
+- If the final automatic check failed and left a `QUARANTINE.lock` (usually because the tunnel wasn't connected during restore), just connect the tunnel and double-click `Start-Claude.cmd` — recovery checks run automatically and clear the lock once the link is clean.
+
+### 12.2 One-click clean OAuth login browser (`Open-Login-Browser.cmd`)
+
+Section 4 explained why you shouldn't open Claude's OAuth link in your everyday Chinese browser. Double-clicking `Open-Login-Browser.cmd` handles most of the browser hygiene for you:
+
+1. **What it sets up automatically:**
+   - Finds Chrome on your PC (if Chrome isn't installed in the standard locations, it tells you and exits with an error code instead of pretending it worked).
+   - Launches Chrome with a separate, clean profile folder **outside the repository**: `C:\Users\<you>\AppData\Local\ClaudeSandboxLoginProfile`. No personal history or cookies mixed in, and nothing inside the repo to accidentally commit to git.
+   - Forces Chrome's traffic through the upstream fixed proxy `IP:port` from `.env`. **Your proxy password is NOT placed on the command line** (so other programs on your PC inspecting process arguments can't read it).
+   - Passes `--lang=en-US` and `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` to reduce WebRTC IP leaks.
+   - Opens `https://api.ipify.org` first so you can check the exit IP right away.
+2. **What you still need to do by hand:**
+   - **Proxy login popup:** if Chrome shows a proxy sign-in box, enter your **proxy provider's username and password** (NOT your Claude password).
+   - **Verify the IP on screen:** confirm the IP shown on `api.ipify.org` is **character-for-character identical** to your fixed IP (`EXPECTED_EXIT_IP`). Do not continue logging in if it differs.
+   - **Timezone honesty check:** the container's timezone is fixed to `America/Chicago`, **but Chrome on Windows reads its timezone from the Windows system clock**. If Windows is still on Beijing time (UTC+8), websites checking `Intl.DateTimeFormat` will still see UTC+8. The script **never changes your Windows timezone on its own**. If you want timezone to match a US Central IP too:
+     - Right-click the Windows clock → **Adjust date/time** → turn **Set time zone automatically** off → set Time zone to **`(UTC-06:00) Central Time (US & Canada)`**;
+     - Open the OAuth URL in this clean browser, authorize, and paste the code back into your sandbox terminal;
+     - Close this clean browser window and switch Windows timezone back to **`(UTC+08:00) Beijing`** (you can turn automatic timezone back on afterward).
+   - **Use this window for one thing only:** opening your Claude OAuth link. Don't browse personal sites, YouTube, shopping, or personal email in it. Once `claude auth status` inside the sandbox confirms you're logged in, close the browser window — Claude runs inside the container and does not need this browser window left open.
+
+### 12.3 One-click anonymized diagnostic report (`Doctor.cmd`)
+
+Need help debugging and worried about pasting secrets in logs? Double-click `Doctor.cmd`.
+
+- **100% read-only:** it never starts or stops containers, never edits `.env`, never touches network or proxy settings, and never dumps container environment variable lists (so any API keys in container env stay out of the report).
+- **What it checks:** Windows build, CPU and virtualization (checks `HypervisorPresent` too, so it won't scare you with a false "virtualization disabled" warning once Hyper-V is running), WSL status and distro version, Docker and Compose versions, whether required `.env` keys are present (checks presence only, never prints values), underlay adapter status and route ownership, Windows `ProxyEnable`, `nm_auth.txt` format and ACL (usernames masked), `QUARANTINE.lock` presence and masked reason, watchdog Scheduled Task state plus the last 15 watchdog log lines, container status/user/network mode/read-only/privileged flags (never env vars), attached networks and `Internal` flag, default routes inside `cc-claude` (expected `0`), and container `TZ`/`LANG`/`LC_ALL`.
+- **Redaction layers built in:**
+  - All IPv4 addresses are masked to `x.x.*.*` form (first two octets only);
+  - Proxy password, full `user:pass` string, full upstream/expected IPs, your Windows username, your PC name, legacy tunnel/provider names in old debug log lines, and any non-ASCII text (like Chinese adapter names) are replaced with `<...>` placeholders;
+  - **Hard pre-write gate:** if the full password or full upstream IP is still detected anywhere in the final text, the script throws an error and **refuses to write the file**.
+- **Where the report goes:** saved as `logs\doctor-report-YYYYMMDD-HHMMSS.txt` and also printed to the console.
+- **One last human check:** automated redaction is strict, but still open the `.txt` in Notepad and give it a quick once-over before pasting it on GitHub Issues or sending it to someone you don't know. It's only one page long and contains no chat prompts or code.
+
+### 12.4 Open-source license and built-in repo protections
+
+- **License:** MIT (see the `LICENSE` file in the repo root). You can use, modify, share, and use it commercially — just keep the copyright notice. It comes "as is" without warranty (standard MIT terms; read together with Section 11's compliance notes).
+- **What `.gitignore` already keeps out of git:** `.env`, `.env.bak*`, `secrets/nm_auth.txt`, encrypted backups in `backups/`, pre-restore folders `private-backup*/`, `QUARANTINE.lock`, logs in `logs/`, `workspace/`, and downloaded binaries.
+- **Before pushing to your own fork:** spend two seconds running `git status --ignored`. Confirm `.env`, `secrets/nm_auth.txt`, `backups/` and similar items sit under `Ignored files` and never under files to be committed.
